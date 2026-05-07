@@ -14,7 +14,7 @@ build-rust:
 
 build-python:
 	cd servers/python && python3 -m venv .venv && \
-		.venv/bin/pip install --quiet -r requirements.txt
+		.venv/bin/pip install --quiet --disable-pip-version-check -r requirements.txt
 
 build-nodejs:
 	cd servers/nodejs && npm ci

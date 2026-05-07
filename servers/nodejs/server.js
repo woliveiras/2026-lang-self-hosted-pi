@@ -1,5 +1,5 @@
 import Fastify from 'fastify'
-import Database from 'better-sqlite3'
+import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'url'
 import path from 'path'
 
@@ -8,7 +8,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const PORT = parseInt(process.env.PORT ?? '8080', 10)
 const DB_PATH = process.env.DB_PATH ?? path.join(__dirname, '../../data/benchmark.db')
 
-const db = new Database(DB_PATH)
+const db = new DatabaseSync(DB_PATH)
 
 db.exec(`
   CREATE TABLE IF NOT EXISTS items (
