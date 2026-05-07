@@ -11,7 +11,7 @@ blocks: ["0004", "0005", "0006", "0007", "0008", "0009"]
 
 # 0003 — SQLite Setup
 
-## Contexto
+## Context
 
 All five servers share the same SQLite database file (`data/benchmark.db`).
 The database must be created and pre-populated with exactly 1000 rows before any
@@ -21,20 +21,20 @@ data states and the measurements are not comparable.
 The benchmark harness (spec 0009) also re-seeds the database between runs, so the
 setup script must be idempotent and fast.
 
-## Objetivo
+## Goal
 
 Provide a Python script (`benchmark/setup_db.py`) that creates the `items` table and
 inserts exactly 1000 rows into `data/benchmark.db`, idempotently, in under 5 seconds.
 
-## Não-objetivos
+## Non-goals
 
 - Migrating schema changes (this is a research prototype, not a production app)
 - Generating random item names (sequential `item-001` … `item-1000` is sufficient)
 - Seeding data for any language-specific test beyond the shared benchmark database
 
-## Requisitos funcionais
+## Functional requirements
 
-| ID | Requisito |
+| ID | Requirement |
 |---|---|
 | RF1 | Script accepts `--db-path` argument (default: `data/benchmark.db` relative to repo root) |
 | RF2 | Script creates the `items` table if it does not exist (schema from spec 0002) |
@@ -44,7 +44,7 @@ inserts exactly 1000 rows into `data/benchmark.db`, idempotently, in under 5 sec
 | RF6 | Script prints the number of inserted rows and exits 0 on success |
 | RF7 | `make setup-db` invokes the script |
 
-## Contratos
+## Contracts
 
 ### Schema (same as spec 0002)
 
@@ -85,7 +85,7 @@ setup-db:
 	python3 benchmark/setup_db.py
 ```
 
-## Critérios de aceite
+## Acceptance criteria
 
 - [ ] AC1: Running the script on a non-existent path creates the file and inserts 1000 rows
 - [ ] AC2: Running the script a second time on an existing database resets it to exactly 1000 rows
@@ -96,9 +96,9 @@ setup-db:
 - [ ] AC7: `make setup-db` invokes the script and exits 0
 - [ ] AC8: Script completes in under 5 seconds on the Pi 5
 
-## Riscos
+## Risks
 
-| Risco | Probabilidade | Impacto | Mitigação |
+| Risk | Probability | Impact | Mitigation |
 |---|---|---|---|
-| Race condition if harness runs setup while a server holds the DB open | Baixa | Médio | Harness stops all servers before calling setup (spec 0009 RF2) |
-| `data/` directory does not exist | Baixa | Baixo | Script creates parent directories with `mkdir -p` |
+| Race condition if harness runs setup while a server holds the DB open | Low | Medium | Harness stops all servers before calling setup (spec 0009 RF2) |
+| `data/` directory does not exist | Low | Low | Script creates parent directories with `mkdir -p` |

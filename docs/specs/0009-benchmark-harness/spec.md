@@ -11,7 +11,7 @@ blocks: []
 
 # 0009 — Benchmark Harness
 
-## Contexto
+## Context
 
 The benchmark harness is the measurement engine of the study. It must orchestrate all
 five servers according to the experimental protocol defined in the study design:
@@ -22,7 +22,7 @@ latency, RAM, CPU, startup time, binary size).
 Without a correct and reproducible harness, the collected data cannot support the
 study's four research questions.
 
-## Objetivo
+## Goal
 
 Provide `benchmark/benchmark.py` — a Python orchestrator that starts each server binary,
 waits for it to be ready, runs `wrk` with the Lua POST script, polls RSS memory via
@@ -31,15 +31,15 @@ waits for it to be ready, runs `wrk` with the Lua POST script, polls RSS memory 
 Also provide `benchmark/setup_db.py` (spec 0003) and `benchmark/wrk_post.lua` (the
 wrk Lua payload script for `POST /items`).
 
-## Não-objetivos
+## Non-goals
 
 - Statistical analysis of the CSV (done in the research repo with R/pandas)
 - Running the benchmark on any machine other than the Pi 5 (x86-64 numbers are not valid)
 - Automatic re-run on thermal violation (manual intervention required)
 
-## Requisitos funcionais
+## Functional requirements
 
-| ID | Requisito |
+| ID | Requirement |
 |---|---|
 | RF1 | Harness runs each server N=30 times with 3 warmup runs discarded (configurable via `--runs` and `--warmup` flags) |
 | RF2 | Harness re-seeds the database (`setup_db.py`) before each measured run |
@@ -54,7 +54,7 @@ wrk Lua payload script for `POST /items`).
 | RF11 | Harness exits non-zero if any server fails to start within 10 seconds |
 | RF12 | Harness kills the server process after each run (clean shutdown) |
 
-## Contratos
+## Contracts
 
 ### CSV schema (20 columns)
 
@@ -119,7 +119,7 @@ Options:
 | nodejs | `node servers/nodejs/server.js` |
 | dotnet | `servers/dotnet/publish/Server` |
 
-## Critérios de aceite
+## Acceptance criteria
 
 - [ ] AC1: Running `python3 benchmark/benchmark.py --runs 1 --warmup 0 --languages go` produces a CSV with exactly 1 row for Go
 - [ ] AC2: CSV contains all 20 columns in the correct order
@@ -132,12 +132,12 @@ Options:
 - [ ] AC9: `swap_mb` is 0 for a correctly configured Pi (swap disabled before run)
 - [ ] AC10: Harness kills the server process cleanly; no zombie processes remain after completion
 
-## Riscos
+## Risks
 
-| Risco | Probabilidade | Impacto | Mitigação |
+| Risk | Probability | Impact | Mitigation |
 |---|---|---|---|
-| Thermal throttling mid-run distorts results | Média | Alto | RF4 enforces cooldown; `cpu_governor=performance` set before run; document Pi cooling setup in README |
-| Pi reboots or crashes mid-run | Baixa | Médio | CSV is written append-per-run (not at end); partial results are recoverable |
-| `wrk` not installed on Pi | Média | Alto | Add `check-env` Makefile target (spec 0001 RF3) and document in README |
-| Python polling at 100 ms misses a RAM spike | Baixa | Baixo | Peak RSS is a conservative measure; acceptable for the study's RQ1 |
+| Thermal throttling mid-run distorts results | Medium | High | RF4 enforces cooldown; `cpu_governor=performance` set before run; document Pi cooling setup in README |
+| Pi reboots or crashes mid-run | Low | Medium | CSV is written append-per-run (not at end); partial results are recoverable |
+| `wrk` not installed on Pi | Medium | High | Add `check-env` Makefile target (spec 0001 RF3) and document in README |
+| Python polling at 100 ms misses a RAM spike | Low | Low | Peak RSS is a conservative measure; acceptable for the study's RQ1 |
 | `/proc/<pid>/status` unavailable on non-Linux hosts | N/A | N/A | Harness is only run on the Pi; development on macOS uses dry-run mode |

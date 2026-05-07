@@ -11,7 +11,7 @@ blocks: ["0009"]
 
 # 0004 — Server: Go
 
-## Contexto
+## Context
 
 Go is one of the five languages under study. It is hypothesized to deliver the best
 balance between throughput and RAM footprint, making it the primary comparison point
@@ -20,20 +20,20 @@ for the other implementations.
 Go was chosen because it compiles to a small static binary with no external runtime,
 which is relevant for resource-constrained single-board computers like the Raspberry Pi 5.
 
-## Objetivo
+## Goal
 
 Implement the full API contract (spec 0002) in Go using the standard library `net/http`
 and `modernc.org/sqlite` (pure-Go SQLite driver, no CGo required).
 
-## Não-objetivos
+## Non-goals
 
 - Connection pooling tuning beyond stdlib defaults
 - TLS or middleware beyond what spec 0002 requires
 - Any endpoint beyond the four defined in spec 0002
 
-## Requisitos funcionais
+## Functional requirements
 
-| ID | Requisito |
+| ID | Requirement |
 |---|---|
 | RF1 | HTTP server using only `net/http` from the standard library (no external HTTP framework) |
 | RF2 | SQLite access via `modernc.org/sqlite v1.50.0` (pure Go, no CGo) |
@@ -43,7 +43,7 @@ and `modernc.org/sqlite` (pure-Go SQLite driver, no CGo required).
 | RF6 | Single-process, single goroutine pool (no custom worker pools) |
 | RF7 | `go.mod` module name: `github.com/woliveiras/2026-lang-self-hosted-pi/servers/go` |
 
-## Contratos
+## Contracts
 
 ### Module layout
 
@@ -80,7 +80,7 @@ require (
 | `PORT` | `8080` |
 | `DB_PATH` | `../../data/benchmark.db` |
 
-## Critérios de aceite
+## Acceptance criteria
 
 All ACs from spec 0002 apply. Additional Go-specific ACs:
 
@@ -91,9 +91,9 @@ All ACs from spec 0002 apply. Additional Go-specific ACs:
 - [ ] AC5: No goroutine leak under 1000 sequential requests (verified with `pprof` or `go test -race`)
 - [ ] AC6: All spec 0002 ACs pass when tested against this binary
 
-## Riscos
+## Risks
 
-| Risco | Probabilidade | Impacto | Mitigação |
+| Risk | Probability | Impact | Mitigation |
 |---|---|---|---|
-| `modernc.org/sqlite` performance is measurably worse than CGo `mattn/go-sqlite3` | Média | Médio | Acceptable trade-off: CGo complicates cross-compile for arm64. Document decision. |
-| Cross-compile on macOS arm64 for `GOOS=linux GOARCH=arm64` produces wrong binary | Baixa | Alto | Verify with `file` command in CI; add AC2 |
+| `modernc.org/sqlite` performance is measurably worse than CGo `mattn/go-sqlite3` | Medium | Medium | Acceptable trade-off: CGo complicates cross-compile for arm64. Document decision. |
+| Cross-compile on macOS arm64 for `GOOS=linux GOARCH=arm64` produces wrong binary | Low | High | Verify with `file` command in CI; add AC2 |

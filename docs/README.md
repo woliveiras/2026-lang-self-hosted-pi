@@ -5,144 +5,143 @@ this repository. Read it before touching any code.
 
 ---
 
-## O que este projeto é
+## What this project is
 
-Este repositório contém as **cinco implementações de servidor HTTP** e o **harness de
-benchmark** de um estudo empírico comparando linguagens de programação em hardware
-de borda (_edge_) com recursos limitados.
+This repository contains the **five HTTP server implementations** and the **benchmark
+harness** of an empirical study comparing programming languages on resource-constrained
+edge hardware.
 
-O estudo compara Go, Rust, Python, Node.js e .NET em um **Raspberry Pi 5 (8 GB RAM,
-arm64)**, executando uma carga de trabalho realista: um servidor HTTP com operações
-CRUD em SQLite. O objetivo é responder, com dados medidos, qual linguagem oferece o
-melhor equilíbrio entre desempenho e consumo de memória nesse contexto.
+The study compares Go, Rust, Python, Node.js, and .NET on a **Raspberry Pi 5 (8 GB RAM,
+arm64)**, running a realistic workload: an HTTP server with CRUD operations on SQLite.
+The goal is to answer, with measured data, which language offers the best balance
+between performance and memory consumption in this context.
 
-O estudo completo (design, perguntas de pesquisa, protocolo estatístico, trabalho
-relacionado) está documentado no repositório de pesquisa separado:
-`woliveiras/research`, arquivo `papers/2026-lang-self-hosted-pi/study_design.md`.
+The full study (design, research questions, statistical protocol, related work) is
+documented in the separate research repository:
+`woliveiras/research`, file `papers/2026-lang-self-hosted-pi/study_design.md`.
 
 ---
 
-## Perguntas de pesquisa (resumo)
+## Research questions (summary)
 
-| # | Pergunta |
+| # | Question |
 |---|---|
-| RQ1 | Qual linguagem tem menor footprint de RAM em estado idle e sob carga? |
-| RQ2 | Qual linguagem oferece o melhor equilíbrio entre throughput e RAM? (métrica: `rps_per_mb = rps / ram_peak_mb`) |
-| RQ3 | Qual linguagem tem menor tempo de startup e menor tamanho de binário? |
-| RQ4 | Qual linguagem consome menos energia por requisição? |
+| RQ1 | Which language has the lowest RAM footprint at idle and under load? |
+| RQ2 | Which language offers the best balance between throughput and RAM? (metric: `rps_per_mb = rps / ram_peak_mb`) |
+| RQ3 | Which language has the shortest startup time and smallest binary size? |
+| RQ4 | Which language consumes the least energy per request? |
 
-A métrica-chave do estudo é **`rps_per_mb`**: requests per second dividido pelo pico de
-RAM em MB. Ela operacionaliza "melhor equilíbrio" de forma mensurável e falsificável.
-
----
-
-## Hipóteses declaradas (pré-registro)
-
-Para evitar viés de confirmação, as hipóteses são declaradas antes da coleta de dados:
-
-- **H1 (Go)**: Go terá o melhor `rps_per_mb` por combinar alta performance com baixo uso
-  de memória e GC concorrente de baixa latência (pausas tipicamente abaixo de 1 ms).
-- **H2 (Rust)**: Rust terá o menor footprint de RAM e maior throughput bruto.
-- **H3 (Python)**: Python terá o menor throughput e maior uso de RAM (limite inferior).
-- **H4 (.NET)**: .NET e Node.js ficarão entre Go/Rust e Python.
+The key study metric is **`rps_per_mb`**: requests per second divided by peak RAM in MB.
+It operationalizes "best balance" in a measurable and falsifiable way.
 
 ---
 
-## Matriz de linguagens e versões
+## Declared hypotheses (pre-registration)
 
-Todas as versões foram verificadas nas documentações oficiais em 07/05/2026.
+To avoid confirmation bias, hypotheses are declared before data collection:
 
-| Linguagem | Versão | Framework HTTP | Driver SQLite |
+- **H1 (Go)**: Go will have the best `rps_per_mb` by combining high performance with
+  low memory usage and a concurrent low-latency GC (pauses typically below 1 ms).
+- **H2 (Rust)**: Rust will have the lowest RAM footprint and highest raw throughput.
+- **H3 (Python)**: Python will have the lowest throughput and highest RAM usage (lower bound).
+- **H4 (.NET)**: .NET and Node.js will fall between Go/Rust and Python.
+
+---
+
+## Language and version matrix
+
+All versions verified against official documentation on 2026-05-07.
+
+| Language | Version | HTTP Framework | SQLite Driver |
 |---|---|---|---|
-| Go | **1.26.2** | `net/http` (stdlib) | `modernc.org/sqlite v1.50.0` (pure Go, sem CGo) |
-| Rust | **1.95.0** | Axum **0.8.9** | `sqlx` com feature `sqlite` + `runtime-tokio` |
+| Go | **1.26.2** | `net/http` (stdlib) | `modernc.org/sqlite v1.50.0` (pure Go, no CGo) |
+| Rust | **1.95.0** | Axum **0.8.9** | `sqlx` with `sqlite` feature + `runtime-tokio` |
 | Python | **3.13** | FastAPI **0.136.1** + granian | `sqlite3` (builtin) |
 | Node.js | **24 LTS** | Fastify **5.8.5** | `better-sqlite3` (sync, native addon) |
 | .NET | **10.0 LTS** | ASP.NET Core Minimal APIs + Kestrel (Native AOT) | `Microsoft.Data.Sqlite` 9.x |
 
-### Por que essas escolhas de framework?
+### Why these framework choices?
 
-- **Go `net/http`**: sem framework externo — a stdlib é suficiente e elimina variáveis
-  de desempenho introduzidas por frameworks.
-- **Rust Axum**: framework mais adotado no ecossistema async Rust em 2026; built on Tokio.
-- **Python FastAPI + granian**: FastAPI é o framework Python de maior performance no ecossistema
-  maduro. `granian` substitui `uvicorn` como servidor ASGI — é implementado em Rust, 2–3×
-  mais rápido que uvicorn, e é drop-in replacement sem mudança no código da aplicação. É a
-  recomendação crescente da comunidade FastAPI em 2026.
-- **Node.js Fastify**: ~2–3× mais rápido que Express em benchmarks; representa o
-  estado da arte em Node.js HTTP.
-- **.NET Minimal APIs + Native AOT**: menor overhead que MVC; Kestrel é um dos servidores HTTP
-  mais rápidos do ecossistema .NET. `PublishAot=true` é uma feature nativa do .NET 10 que
-  elimina o JIT em runtime, reduzindo startup time, RAM e tamanho do binário — configuração
-  ideal para hardware com recursos limitados.
+- **Go `net/http`**: no external framework — the stdlib is sufficient and eliminates
+  performance variables introduced by frameworks.
+- **Rust Axum**: the most widely adopted framework in the async Rust ecosystem in 2026; built on Tokio.
+- **Python FastAPI + granian**: FastAPI is the highest-performance Python framework in the
+  mature ecosystem. `granian` replaces `uvicorn` as the ASGI server — it is implemented in Rust,
+  2-3x faster than uvicorn, and is a drop-in replacement without any application code changes.
+  It is the growing community recommendation for FastAPI in 2026.
+- **Node.js Fastify**: ~2-3x faster than Express in benchmarks; represents the
+  current best practice for Node.js HTTP.
+- **.NET Minimal APIs + Native AOT**: lower overhead than MVC; Kestrel is one of the fastest HTTP
+  servers in the .NET ecosystem. `PublishAot=true` is a native .NET 10 feature that eliminates
+  the JIT at runtime, reducing startup time, RAM, and binary size — ideal for resource-constrained hardware.
 
-### Por que `modernc.org/sqlite` e não `mattn/go-sqlite3`?
+### Why `modernc.org/sqlite` instead of `mattn/go-sqlite3`?
 
-`mattn/go-sqlite3` requer CGo, o que complica a cross-compilação para `linux/arm64` a
-partir de macOS. `modernc.org/sqlite` é uma port pure-Go do SQLite, sem CGo, que
-cross-compila trivialmente com `CGO_ENABLED=0 GOARCH=arm64 GOOS=linux`.
+`mattn/go-sqlite3` requires CGo, which complicates cross-compilation to `linux/arm64`
+from macOS. `modernc.org/sqlite` is a pure-Go port of SQLite, no CGo, that cross-compiles
+trivially with `CGO_ENABLED=0 GOARCH=arm64 GOOS=linux`.
 
-### Por que .NET 10 e não .NET 8?
+### Why .NET 10 instead of .NET 8?
 
-.NET 10 é o LTS mais recente (lançado em novembro de 2025). .NET 8 ainda é suportado
-até novembro de 2026, mas um estudo publicado em 2026 deve usar o LTS atual.
+.NET 10 is the most recent LTS (released November 2025). .NET 8 is still supported
+until November 2026, but a study published in 2026 should use the current LTS.
 
-### Tecnologias consideradas e descartadas
+### Technologies considered and rejected
 
-As alternativas abaixo foram avaliadas explicitamente antes de iniciar a implementação.
-A documentação da rejeição está aqui para evitar retrabalho e garantir reprodutibilidade.
+The alternatives below were explicitly evaluated before starting implementation.
+Documenting the rejection avoids rework and ensures reproducibility.
 
-| Linguagem | Alternativa | Decisão | Justificativa |
+| Language | Alternative | Decision | Rationale |
 |---|---|---|---|
-| Go | Fiber (fasthttp) | Rejeitado | 2–3× mais rápido que `net/http` em benchmarks HTTP-bound, mas muda a unidade de comparação de "runtime da linguagem" para "escolha de framework". A hipótese sobre Go é sobre o runtime, não sobre um framework de nicho. |
-| Rust | actix-web | Rejeitado | Historicamente lidera rankings TechEmpower em Rust. Rejeitado porque (1) Axum é o padrão atual da comunidade e (2) o workload é SQLite-bound — o gargalo é o disco, não o HTTP layer, tornando a diferença entre frameworks marginal. |
-| Python | uvicorn | Substituído por granian | Escolha original. Substituído porque granian é hoje a recomendação da comunidade FastAPI: implementado em Rust, 2–3× mais rápido sob carga, drop-in replacement sem mudança no código da aplicação. |
-| Node.js | hyper-express (µWS) | Rejeitado | O servidor HTTP mais rápido em Node.js, via binding C++ de µWebSockets.js. Rejeitado porque não é Node.js idiomático — o binding C++ quebra o framing de comparação entre linguagens. Fastify é a opção mais rápida em JS puro. |
-| .NET | Publish JIT padrão | Substituído por Native AOT | Plano original. Substituído porque `PublishAot=true` é feature nativa do .NET 10, elimina overhead do JIT em runtime, reduz RAM e tamanho do binário. `Microsoft.Data.Sqlite` e Minimal APIs são compatíveis com AOT. |
+| Go | Fiber (fasthttp) | Rejected | 2-3x faster than `net/http` in HTTP-bound benchmarks, but changes the unit of comparison from "language runtime" to "framework choice". The Go hypothesis is about the runtime, not a niche framework. |
+| Rust | actix-web | Rejected | Historically leads TechEmpower rankings in Rust. Rejected because (1) Axum is the current community standard and (2) the workload is SQLite-bound — the bottleneck is disk, not the HTTP layer, making the difference between frameworks marginal. |
+| Python | uvicorn | Replaced by granian | Original choice. Replaced because granian is now the FastAPI community recommendation: implemented in Rust, 2-3x faster under load, drop-in replacement without any application code changes. |
+| Node.js | hyper-express (µWS) | Rejected | The fastest Node.js HTTP server, via C++ binding to µWebSockets.js. Rejected because it is not idiomatic Node.js — the C++ binding breaks the language-comparison framing. Fastify is the fastest option in pure JS. |
+| .NET | Standard JIT publish | Replaced by Native AOT | Original plan. Replaced because `PublishAot=true` is a native .NET 10 feature, eliminates JIT overhead at runtime, reduces RAM and binary size. `Microsoft.Data.Sqlite` and Minimal APIs are AOT-compatible. |
 
 ---
 
-## Hardware de destino
+## Target hardware
 
-| Spec | Valor |
+| Spec | Value |
 |---|---|
-| Modelo | Raspberry Pi 5 |
+| Model | Raspberry Pi 5 |
 | RAM | 8 GB |
 | CPU | Cortex-A76 quad-core 2.4 GHz |
 | Arch | `aarch64` (`linux/arm64`) |
-| Armazenamento | SD card ≥ 32 GB |
+| Storage | SD card ≥ 32 GB |
 | OS | Raspberry Pi OS Lite 64-bit (Debian Bookworm) |
 
-### Configuração do ambiente de medição
+### Measurement environment setup
 
-Antes de qualquer run de benchmark:
+Before any benchmark run:
 
-1. CPU governor: `performance` (sem throttling dinâmico)
+1. CPU governor: `performance` (no dynamic throttling)
    ```bash
    echo performance | sudo tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor
    ```
-2. Swap desabilitado:
+2. Disable swap:
    ```bash
    sudo swapoff -a
    ```
-3. Resfriamento: aguardar temperatura do core ≤ baseline + 5°C entre runs
-4. Sem outros processos relevantes rodando (verificar com `htop`)
+3. Thermal cooldown: wait until core temperature ≤ baseline + 5°C between runs
+4. No other significant processes running (verify with `htop`)
 
 ---
 
-## Estrutura do repositório
+## Repository structure
 
 ```
 2026-lang-self-hosted-pi/
-├── mise.toml               # versões pinadas de todas as 5 linguagens
-├── mise.lock               # committed — reprodutibilidade exata
-├── Makefile                # targets de build, setup, limpeza
+├── mise.toml               # pinned versions for all 5 language toolchains
+├── mise.lock               # committed — ensures exact reproducibility
+├── Makefile                # build, setup, and clean targets
 ├── .gitignore
-├── README.md               # README de usuário (quick start)
+├── README.md               # user-facing README (quick start)
 ├── docs/
-│   ├── README.md           # este arquivo — contexto completo do projeto
-│   └── specs/              # spec-driven: contratos de implementação
-│       ├── README.md       # índice de todas as specs
+│   ├── README.md           # this file — full project context
+│   └── specs/              # spec-driven: implementation contracts
+│       ├── README.md       # index of all specs
 │       ├── _template/
 │       ├── 0001-monorepo-scaffold/
 │       ├── 0002-api-contract/
@@ -160,31 +159,31 @@ Antes de qualquer run de benchmark:
 │   ├── nodejs/             # Node.js: Fastify + better-sqlite3
 │   └── dotnet/             # .NET 10: ASP.NET Core Minimal APIs (Native AOT)
 ├── benchmark/
-│   ├── benchmark.py        # orquestrador principal
-│   ├── setup_db.py         # cria e popula data/benchmark.db
-│   └── wrk_post.lua        # script Lua para wrk (POST /items)
+│   ├── benchmark.py        # main orchestrator
+│   ├── setup_db.py         # creates and seeds data/benchmark.db
+│   └── wrk_post.lua        # Lua script for wrk (POST /items)
 └── data/
-    └── .gitkeep            # diretório versionado; CSV e DB ignorados
+    └── .gitkeep            # directory tracked; CSV and DB files are gitignored
 ```
 
 ---
 
-## API Contract (resumo executivo)
+## API Contract (executive summary)
 
-Todos os 5 servidores implementam **exatamente** os mesmos 4 endpoints. Qualquer
-divergência invalida a comparação. O contrato completo está em
+All 5 servers implement **exactly** the same 4 endpoints. Any behavioral divergence
+invalidates the comparison. The full contract is in
 [`docs/specs/0002-api-contract/spec.md`](specs/0002-api-contract/spec.md).
 
 ### Endpoints
 
-| Method | Path | Status de sucesso | Body de sucesso |
+| Method | Path | Success status | Success body |
 |---|---|---|---|
-| `GET` | `/items` | 200 | `[{id, name, created_at}, …]` — `[]` se vazio |
+| `GET` | `/items` | 200 | `[{id, name, created_at}, …]` — `[]` if empty |
 | `GET` | `/items/:id` | 200 | `{id, name, created_at}` |
 | `GET` | `/items/:id` (not found) | 404 | `{"error": "not found"}` |
 | `POST` | `/items` | 201 | `{id, name, created_at}` |
-| `POST` | `/items` (sem `name`) | 400 | `{"error": "name is required"}` |
-| `DELETE` | `/items/:id` | 204 | (sem body) |
+| `POST` | `/items` (missing `name`) | 400 | `{"error": "name is required"}` |
+| `DELETE` | `/items/:id` | 204 | (no body) |
 | `DELETE` | `/items/:id` (not found) | 404 | `{"error": "not found"}` |
 
 ### Schema SQLite
@@ -197,60 +196,60 @@ CREATE TABLE IF NOT EXISTS items (
 );
 ```
 
-### Configuração via environment variables
+### Environment variable configuration
 
-| Variável | Padrão | Descrição |
+| Variable | Default | Description |
 |---|---|---|
-| `PORT` | `8080` | Porta TCP |
-| `DB_PATH` | `../../data/benchmark.db` | Caminho para o arquivo SQLite |
+| `PORT` | `8080` | TCP port |
+| `DB_PATH` | `../../data/benchmark.db` | Path to SQLite file |
 
-### Restrições importantes
+### Important constraints
 
-- **Single-process**: nenhum servidor pode fazer fork ou usar múltiplos workers.
-  Python usa `uvicorn --workers 1`. Node.js não usa `cluster`.
-- **Sem pré-carregamento**: nenhum servidor carrega todas as linhas em memória na
-  inicialização. Cada requisição faz query ao banco.
-- **Sem autenticação ou rate limiting**: o objetivo é medir a performance do servidor
-  em si, sem overhead de middleware.
+- **Single-process**: no server may fork or use multiple workers.
+  Python uses `granian --workers 1`. Node.js does not use `cluster`.
+- **No pre-loading**: no server loads all rows into memory at startup.
+  Every request queries the database.
+- **No authentication or rate limiting**: the goal is to measure raw server
+  performance without middleware overhead.
 
 ---
 
-## Protocolo de benchmark (resumo executivo)
+## Benchmark protocol (executive summary)
 
-O protocolo completo está em
+The full protocol is in
 [`docs/specs/0009-benchmark-harness/spec.md`](specs/0009-benchmark-harness/spec.md).
 
-### Parâmetros do wrk
+### wrk parameters
 
 ```bash
 wrk -t4 -c50 -d30s -L --script benchmark/wrk_post.lua http://localhost:8080/items
 ```
 
-- 4 threads, 50 conexões concorrentes, 30 segundos por run
-- `-L`: latency histogram (percentis p50, p75, p90, p99)
-- Lua script: `POST /items` com body `{"name":"bench-item"}`
+- 4 threads, 50 concurrent connections, 30 seconds per run
+- `-L`: latency histogram (percentiles p50, p75, p90, p99)
+- Lua script: `POST /items` with body `{"name":"bench-item"}`
 
-### Número de runs
+### Number of runs
 
-- **N = 30** runs medidos por servidor (descartando 3 warmup)
-- Ordem dos servidores **randomizada** a cada repetição (evita position bias)
-- Cooldown térmico entre runs (idle até temp ≤ baseline + 5°C)
+- **N = 30** measured runs per server (discarding 3 warmup runs)
+- Server order **randomized** each repetition (avoids position bias)
+- Thermal cooldown between runs (idle until temp ≤ baseline + 5°C)
 
-### Métricas coletadas por run
+### Metrics collected per run
 
-| Métrica | Como medir |
+| Metric | How to measure |
 |---|---|
-| RPS | parse do stdout do wrk |
-| Latência (p50–p99) | parse do stdout do wrk |
-| RAM peak (MB) | polling `/proc/<pid>/status` a cada 100 ms; máximo do RSS |
-| CPU médio (%) | `/proc/<pid>/stat` durante a janela do wrk |
-| Startup time (s) | wall-clock: `subprocess.Popen` → primeiro `GET /items` com 200 |
-| Binary size (bytes) | `os.path.getsize()` antes do run |
-| `rps_per_mb` | derivado: `rps / ram_peak_mb` |
+| RPS | parse wrk stdout |
+| Latency (p50-p99) | parse wrk stdout |
+| Peak RAM (MB) | poll `/proc/<pid>/status` every 100 ms; take max RSS |
+| Average CPU (%) | `/proc/<pid>/stat` during the wrk window |
+| Startup time (s) | wall-clock: `subprocess.Popen` → first `GET /items` with 200 |
+| Binary size (bytes) | `os.path.getsize()` before the run |
+| `rps_per_mb` | derived: `rps / ram_peak_mb` |
 
-### CSV de saída
+### Output CSV
 
-O harness escreve append por run em `data/benchmarks.csv` com 20 colunas:
+The harness appends one row per run to `data/benchmarks.csv` with 20 columns:
 
 ```
 run_id, language, run_number, is_warmup,
@@ -266,10 +265,10 @@ timestamp_utc
 
 ## Tooling
 
-### mise — gerenciamento de versões
+### mise — version management
 
-`mise` pina as versões de todas as linguagens no arquivo `mise.toml` na raiz. O
-`mise.lock` é commitado para garantir reprodutibilidade exata.
+`mise` pins all language versions in `mise.toml` at the repo root.
+`mise.lock` is committed to ensure exact reproducibility.
 
 ```toml
 [tools]
@@ -280,46 +279,46 @@ node   = "24"
 dotnet = "10"
 ```
 
-**Instalação:**
+**Installation:**
 ```bash
 curl https://mise.run | sh
 mise install
 ```
 
-**Nota para o Pi:** o plugin de .NET do mise pode não suportar `linux/arm64`
-nativamente. Se necessário, usar o script oficial:
+**Note for the Pi:** the mise .NET plugin may not support `linux/arm64` natively.
+If needed, use the official script:
 ```bash
 curl -sSL https://dot.net/v1/dotnet-install.sh | bash -s -- --channel 10.0
 ```
 
 ### make — task runner
 
-Sem dependências além das linguagens. Funciona em macOS (dev), Pi (medição), e CI.
+No dependencies beyond the language toolchains. Works on macOS (dev), Pi (measurement), and CI.
 
-| Target | O que faz |
+| Target | What it does |
 |---|---|
-| `make build-all` | Compila os 5 servidores em sequência |
+| `make build-all` | Builds all 5 servers in sequence |
 | `make build-go` | `CGO_ENABLED=0 GOARCH=arm64 GOOS=linux go build` |
 | `make build-rust` | `cargo build --release --target aarch64-unknown-linux-gnu` |
-| `make build-python` | Cria `.venv` + `pip install -r requirements.txt` |
+| `make build-python` | Creates `.venv` + `pip install -r requirements.txt` |
 | `make build-nodejs` | `npm ci` |
 | `make build-dotnet` | `dotnet publish -r linux-arm64 --self-contained` |
-| `make setup-db` | Cria e popula `data/benchmark.db` com 1000 rows |
-| `make clean` | Remove binários e `data/benchmark.db` |
-| `make check-env` | Valida que `wrk`, `python3` e toolchains estão no `$PATH` |
+| `make setup-db` | Creates and seeds `data/benchmark.db` with 1000 rows |
+| `make clean` | Removes binaries and `data/benchmark.db` |
+| `make check-env` | Validates that `wrk`, `python3`, and toolchains are on `$PATH` |
 
 ### CI (GitHub Actions)
 
-O workflow `.github/workflows/build.yml` roda `mise install` + `make build-all` em
-cada push e PR. Não executa o benchmark (requer o Pi físico).
+The `.github/workflows/build.yml` workflow runs `mise install` + `make build-all` on
+every push and PR. It does not run the benchmark (requires the physical Pi).
 
 ---
 
-## Ordem de implementação (dependency graph)
+## Implementation order (dependency graph)
 
 ```
-0001 (scaffold) ──────────────────────────────────────── prerequisito geral
-0002 (api-contract) ──────────────────────────────────── contrato compartilhado
+0001 (scaffold) ──────────────────────────────────────── general prerequisite
+0002 (api-contract) ──────────────────────────────────── shared contract
     │
     └─── 0003 (sqlite-setup) ─────────────────────────── shared DB
              │
@@ -330,66 +329,63 @@ cada push e PR. Não executa o benchmark (requer o Pi físico).
              └─── 0008 (server-dotnet) ─────────────────┘
 ```
 
-Specs 0004–0008 são independentes entre si e podem ser implementadas em paralelo.
+Specs 0004-0008 are independent of each other and can be implemented in parallel.
 
 ---
 
-## Decisões de design (para contexto de agentes)
+## Design decisions (for agent context)
 
-### Por que single-process em todos os servidores?
+### Why single-process for all servers?
 
-Para comparar as linguagens de forma justa, cada servidor deve usar exatamente um
-processo. Múltiplos workers ou processos forkeados amplificam o consumo de RAM
-proporcionalmente ao número de workers, tornando a comparação dependente da
-configuração em vez das características da linguagem.
+To compare languages fairly, each server must use exactly one process. Multiple workers
+or forked processes amplify RAM consumption proportionally to the number of workers,
+making the comparison dependent on configuration rather than language characteristics.
 
-### Por que SQLite e não PostgreSQL?
+### Why SQLite instead of PostgreSQL?
 
-O estudo foca em hardware embarcado/edge onde um banco de dados externo pode não estar
-disponível. SQLite embutido é o caso de uso real. Além disso, elimina a variável de
-latência de rede para o banco.
+The study focuses on embedded/edge hardware where an external database may not be
+available. Embedded SQLite is the real-world use case. It also eliminates the variable
+of network latency to the database.
 
-### Por que pré-popular com 1000 rows?
+### Why pre-populate with 1000 rows?
 
-1000 rows é suficiente para que o `GET /items` retorne um payload não-trivial (~50 KB
-JSON), exercitando serialização. É pequeno o suficiente para não distorcer o tempo de
-startup ou consumo de RAM.
+1000 rows is sufficient for `GET /items` to return a non-trivial payload (~50 KB JSON),
+exercising serialization. It is small enough not to distort startup time or RAM usage.
 
-### Por que `rps_per_mb` como métrica principal?
+### Why `rps_per_mb` as the primary metric?
 
-Throughput bruto (RPS) favorece linguagens com maior uso de RAM (mais cache, buffers,
-pre-alocação). RAM footprint puro favorece linguagens com menor throughput. `rps_per_mb`
-captura o trade-off em uma única dimensão e é diretamente relevante para decidir qual
-linguagem usar num Pi com 8 GB compartilhados entre múltiplos serviços.
+Raw throughput (RPS) favors languages with higher RAM usage (more cache, buffers,
+pre-allocation). Pure RAM footprint favors languages with lower throughput. `rps_per_mb`
+captures the trade-off in a single dimension and is directly relevant for deciding which
+language to use on a Pi with 8 GB shared across multiple services.
 
-### Por que wrk e não k6 ou ab?
+### Why wrk instead of k6 or ab?
 
-`wrk` está disponível como pacote nativo no Pi OS, gera carga eficiente com poucos
-recursos do cliente, e o suporte a scripts Lua permite POST com body JSON sem overhead
-de configuração. `k6` introduziria dependência de runtime JavaScript no cliente de
-carga.
+`wrk` is available as a native package on Pi OS, generates efficient load with few client
+resources, and Lua script support allows POST with JSON body without configuration overhead.
+`k6` would introduce a JavaScript runtime dependency on the load-generation client.
 
 ---
 
-## O que NÃO está neste repositório
+## What is NOT in this repository
 
-- Análise estatística dos dados (R/Python scripts no repositório de pesquisa)
-- O paper LaTeX (em `woliveiras/research/papers/2026-lang-self-hosted-pi/`)
-- Dados medidos (`data/*.csv` e `data/*.db` são gitignored — coletados no Pi)
-- Scripts de provisionamento do Pi OS
+- Statistical analysis of the data (R/Python scripts in the research repository)
+- The LaTeX paper (in `woliveiras/research/papers/2026-lang-self-hosted-pi/`)
+- Measured data (`data/*.csv` and `data/*.db` are gitignored — collected on the Pi)
+- Pi OS provisioning scripts
 
 ---
 
-## Links para specs
+## Spec index
 
-| Spec | Descrição |
+| Spec | Description |
 |---|---|
 | [0001 — Monorepo Scaffold](specs/0001-monorepo-scaffold/spec.md) | mise, Makefile, .gitignore, CI |
-| [0002 — API Contract](specs/0002-api-contract/spec.md) | Contrato HTTP completo (todos os servidores) |
+| [0002 — API Contract](specs/0002-api-contract/spec.md) | Full HTTP contract (all servers) |
 | [0003 — SQLite Setup](specs/0003-sqlite-setup/spec.md) | setup_db.py, schema, 1000 seed rows |
 | [0004 — Server: Go](specs/0004-server-go/spec.md) | net/http + modernc.org/sqlite |
 | [0005 — Server: Rust](specs/0005-server-rust/spec.md) | Axum 0.8.9 + sqlx |
-| [0006 — Server: Python](specs/0006-server-python/spec.md) | FastAPI + uvicorn single worker |
+| [0006 — Server: Python](specs/0006-server-python/spec.md) | FastAPI + granian single worker |
 | [0007 — Server: Node.js](specs/0007-server-nodejs/spec.md) | Fastify 5 + better-sqlite3 |
 | [0008 — Server: .NET](specs/0008-server-dotnet/spec.md) | ASP.NET Core 10 Minimal APIs + Kestrel |
 | [0009 — Benchmark Harness](specs/0009-benchmark-harness/spec.md) | benchmark.py, wrk, CSV schema |

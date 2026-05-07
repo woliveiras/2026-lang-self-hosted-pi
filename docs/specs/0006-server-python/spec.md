@@ -11,7 +11,7 @@ blocks: ["0009"]
 
 # 0006 — Server: Python
 
-## Contexto
+## Context
 
 Python is one of the five languages under study. It is expected to have the highest
 RAM footprint and lowest throughput among the five, serving as the lower bound for
@@ -21,22 +21,22 @@ large community of Python developers interested in deploying services on edge ha
 Python 3.13 includes a free-threaded interpreter (PEP 703) as an experimental feature,
 but this study uses the default GIL-enabled build to represent typical deployments.
 
-## Objetivo
+## Goal
 
 Implement the full API contract (spec 0002) in Python using FastAPI 0.136.x as the
 HTTP framework, granian as the ASGI server, and the built-in `sqlite3` module for
 database access.
 
-## Não-objetivos
+## Non-goals
 
 - Using async SQLite drivers (aiosqlite); the built-in `sqlite3` is used for simplicity
 - Multi-worker granian (`--workers N`); single worker required for fair comparison
 - Free-threaded Python 3.13t experimental build
 - Using uvicorn; granian is the chosen ASGI server (see study design for rationale)
 
-## Requisitos funcionais
+## Functional requirements
 
-| ID | Requisito |
+| ID | Requirement |
 |---|---|
 | RF1 | HTTP server using FastAPI 0.136.1 + granian (latest) |
 | RF2 | SQLite access via Python built-in `sqlite3` module |
@@ -46,7 +46,7 @@ database access.
 | RF6 | Virtual environment at `servers/python/.venv` (created by `make build-python`) |
 | RF7 | `requirements.txt` pins exact versions of all dependencies |
 
-## Contratos
+## Contracts
 
 ### Module layout
 
@@ -87,7 +87,7 @@ granian
 | `PORT` | `8080` |
 | `DB_PATH` | `../../data/benchmark.db` |
 
-## Critérios de aceite
+## Acceptance criteria
 
 All ACs from spec 0002 apply. Additional Python-specific ACs:
 
@@ -97,10 +97,10 @@ All ACs from spec 0002 apply. Additional Python-specific ACs:
 - [ ] AC4: No `sqlite3.OperationalError` under 1000 sequential requests
 - [ ] AC5: All spec 0002 ACs pass when tested against this server
 
-## Riscos
+## Risks
 
-| Risco | Probabilidade | Impacto | Mitigação |
+| Risk | Probability | Impact | Mitigation |
 |---|---|---|---|
-| `sqlite3` connection not thread-safe under async handlers | Média | Médio | Use `check_same_thread=False` and a per-request connection, or `run_in_executor` |
-| granian arm64 binary not available as a pre-built wheel | Média | Médio | granian has `linux/aarch64` wheels on PyPI; `pip install granian` should work; fallback: build from source with Rust toolchain available via mise |
-| FastAPI 0.136 drops a dependency that changes behavior | Baixa | Baixo | Pin exact version in requirements.txt |
+| `sqlite3` connection not thread-safe under async handlers | Medium | Medium | Use `check_same_thread=False` and a per-request connection, or `run_in_executor` |
+| granian arm64 binary not available as a pre-built wheel | Medium | Medium | granian has `linux/aarch64` wheels on PyPI; `pip install granian` should work; fallback: build from source with Rust toolchain available via mise |
+| FastAPI 0.136 drops a dependency that changes behavior | Low | Low | Pin exact version in requirements.txt |

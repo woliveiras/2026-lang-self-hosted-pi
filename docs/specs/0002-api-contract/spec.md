@@ -11,7 +11,7 @@ blocks: ["0003", "0004", "0005", "0006", "0007", "0008", "0009"]
 
 # 0002 — API Contract
 
-## Contexto
+## Context
 
 All five server implementations (Go, Rust, Python, Node.js, .NET) must expose **identical**
 HTTP behavior. Any behavioral divergence makes the benchmark measurements incomparable and
@@ -20,21 +20,21 @@ invalidates the study's conclusions.
 This spec defines the single API contract all servers must satisfy. It is language-agnostic.
 Implementation details are in specs 0004–0008.
 
-## Objetivo
+## Goal
 
 Define the complete HTTP API contract — endpoints, request/response shapes, status codes,
 error format, and runtime configuration — that all five servers must implement exactly.
 
-## Não-objetivos
+## Non-goals
 
 - How each language implements the logic internally
 - Authentication, rate limiting, or production hardening
 - Pagination or filtering of the item list
 - Any endpoint beyond the four defined below
 
-## Requisitos funcionais
+## Functional requirements
 
-| ID | Requisito |
+| ID | Requirement |
 |---|---|
 | RF1 | Four endpoints: `GET /items`, `GET /items/:id`, `POST /items`, `DELETE /items/:id` |
 | RF2 | All responses (except 204) carry `Content-Type: application/json` |
@@ -44,7 +44,7 @@ error format, and runtime configuration — that all five servers must implement
 | RF6 | The server must be single-process (no forking, no multi-worker) to ensure fair comparison |
 | RF7 | Startup must not pre-load all rows into memory; every request queries the live database |
 
-## Contratos
+## Contracts
 
 ### Data model
 
@@ -155,7 +155,7 @@ DELETE /items/1 HTTP/1.1
 | `PORT` | `8080` | TCP port to bind |
 | `DB_PATH` | `../../data/benchmark.db` | Path to SQLite file |
 
-## Critérios de aceite
+## Acceptance criteria
 
 These ACs apply to **every** server implementation (0004–0008):
 
@@ -171,10 +171,10 @@ These ACs apply to **every** server implementation (0004–0008):
 - [ ] AC10: Server binds to the port specified by `PORT` env var
 - [ ] AC11: Server opens the database at the path specified by `DB_PATH` env var
 
-## Riscos
+## Risks
 
-| Risco | Probabilidade | Impacto | Mitigação |
+| Risk | Probability | Impact | Mitigation |
 |---|---|---|---|
-| One server returns `null` instead of `[]` for empty list | Baixa | Médio | AC2 catches it before the benchmark run |
-| `created_at` format differs across servers (timezone offset vs Z) | Média | Baixo | Spec explicitly requires ISO-8601 UTC with `Z` suffix; validated in ACs |
-| A server pre-loads rows into memory (unfair RAM baseline) | Baixa | Alto | RF7 forbids it; manual verification before benchmark run |
+| One server returns `null` instead of `[]` for empty list | Low | Medium | AC2 catches it before the benchmark run |
+| `created_at` format differs across servers (timezone offset vs Z) | Medium | Low | Spec explicitly requires ISO-8601 UTC with `Z` suffix; validated in ACs |
+| A server pre-loads rows into memory (unfair RAM baseline) | Low | High | RF7 forbids it; manual verification before benchmark run |

@@ -11,7 +11,7 @@ blocks: ["0003", "0004", "0005", "0006", "0007", "0008", "0009"]
 
 # 0001 — Monorepo Scaffold
 
-## Contexto
+## Context
 
 The study comparing Go, Rust, Python, Node.js, and .NET on Raspberry Pi 5 requires a
 reproducible build and runtime environment. Without pinned versions and a standard task
@@ -23,30 +23,30 @@ task runner (`make`), version-control housekeeping (`.gitignore`), and CI scaffo
 
 It is a prerequisite for every other spec.
 
-## Objetivo
+## Goal
 
 Set up the complete repository scaffold so that any contributor can run
 `mise install && make build-all` and get all five servers compiled on a fresh clone.
 
-## Não-objetivos
+## Non-goals
 
 - Implementing any server (see specs 0004–0008)
 - Configuring the benchmark harness (see spec 0009)
 - Collecting or storing measurement data
 
-## Requisitos funcionais
+## Functional requirements
 
-| ID | Requisito |
+| ID | Requirement |
 |---|---|
 | RF1 | `mise.toml` at repo root pins exact versions for all five language toolchains |
 | RF2 | `mise.lock` committed to ensure exact reproducibility across machines |
-| RF3 | `Makefile` exposes standard targets listed in the Contratos section |
+| RF3 | `Makefile` exposes standard targets listed in the Contracts section |
 | RF4 | `.gitignore` excludes compiled binaries, data files, language build artifacts, and virtual envs |
-| RF5 | Directory structure follows the layout in the Contratos section |
+| RF5 | Directory structure follows the layout in the Contracts section |
 | RF6 | `README.md` at repo root explains the project, prerequisites, and quick-start |
 | RF7 | `.github/workflows/build.yml` runs `mise install` + `make build-all` on every push and PR |
 
-## Contratos
+## Contracts
 
 ### Language versions (`mise.toml`)
 
@@ -122,7 +122,7 @@ data/*.db
 .mise/
 ```
 
-## Critérios de aceite
+## Acceptance criteria
 
 - [ ] AC1: `mise install` exits 0 on macOS (arm64) on a fresh clone
 - [ ] AC2: `mise install` exits 0 on Linux (x86-64) on a fresh clone
@@ -137,10 +137,10 @@ data/*.db
 - [ ] AC11: CI workflow passes on push to `main`
 - [ ] AC12: `data/*.csv` and `data/*.db` are absent from git history
 
-## Riscos
+## Risks
 
-| Risco | Probabilidade | Impacto | Mitigação |
+| Risk | Probability | Impact | Mitigation |
 |---|---|---|---|
-| `mise` community plugin for .NET does not support `linux/arm64` | Média | Alto | Fall back to `dotnet-install.sh` in Makefile for Pi; document in README |
-| `mise.lock` format changes between mise versions | Baixa | Baixo | Pin `jdx/mise-action@v2` in CI; document mise minimum version in README |
-| Cross-compile from x86-64 to arm64 fails for .NET | Média | Médio | Use `dotnet publish -r linux-arm64 --self-contained`; verify in CI with emulation or skip arm64 build in CI |
+| `mise` community plugin for .NET does not support `linux/arm64` | Medium | High | Fall back to `dotnet-install.sh` in Makefile for Pi; document in README |
+| `mise.lock` format changes between mise versions | Low | Low | Pin `jdx/mise-action@v2` in CI; document mise minimum version in README |
+| Cross-compile from x86-64 to arm64 fails for .NET | Medium | Medium | Use `dotnet publish -r linux-arm64 --self-contained`; verify in CI with emulation or skip arm64 build in CI |

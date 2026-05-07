@@ -54,13 +54,13 @@ Draft ──review──▶ Approved ──work──▶ In Progress ──merge
    - Slug is kebab-case, ≤4 words, descriptive
 3. **Fill `spec.md`** in this order:
    - Header (status: Draft, depends_on, blocks)
-   - Contexto: WHY this exists (link proposals/incidents)
-   - Objetivo: ONE sentence
-   - Não-objetivos: prevent scope creep
-   - Requisitos funcionais (RF1, RF2, ...)
-   - Contratos: SQL/API/UI — concrete, copy-pasteable
-   - Critérios de aceite: binary checklist
-   - Riscos
+   - Context: WHY this exists (link proposals/incidents)
+   - Goal: ONE sentence
+   - Non-goals: prevent scope creep
+   - Functional requirements (RF1, RF2, ...)
+   - Contracts: SQL/API/UI — concrete, copy-pasteable
+   - Acceptance criteria: binary checklist
+   - Risks
 4. **Fill `plan.md`** if implementation spans >1 file or >1 endpoint
 5. **Fill `tasks.md`** if implementation has >3 discrete steps
 6. **Update `docs/specs/README.md`** index:

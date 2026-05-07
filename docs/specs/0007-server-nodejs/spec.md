@@ -11,7 +11,7 @@ blocks: ["0009"]
 
 # 0007 — Server: Node.js
 
-## Contexto
+## Context
 
 Node.js is one of the five languages under study. It is widely used for web services
 and is frequently considered for IoT and edge deployments. Node.js 24 LTS is the
@@ -21,20 +21,20 @@ The study uses Fastify (v5) instead of Express because Fastify is significantly 
 and represents the current best practice for Node.js HTTP services. Using a slow
 framework would conflate framework overhead with language overhead.
 
-## Objetivo
+## Goal
 
 Implement the full API contract (spec 0002) in Node.js 24 using Fastify 5.x as the
 HTTP framework and `better-sqlite3` for synchronous SQLite access.
 
-## Não-objetivos
+## Non-goals
 
 - Clustering or worker threads (single-process required)
 - Using `express` or other frameworks
 - Async SQLite drivers; `better-sqlite3` synchronous API is used for simplicity
 
-## Requisitos funcionais
+## Functional requirements
 
-| ID | Requisito |
+| ID | Requirement |
 |---|---|
 | RF1 | HTTP server using Fastify 5.8.5 |
 | RF2 | SQLite access via `better-sqlite3` (synchronous API) |
@@ -44,7 +44,7 @@ HTTP framework and `better-sqlite3` for synchronous SQLite access.
 | RF6 | `package.json` with `"type": "module"` (ESM) and `"engines": {"node": ">=24"}` |
 | RF7 | `package-lock.json` committed for exact reproducibility |
 
-## Contratos
+## Contracts
 
 ### Module layout
 
@@ -87,7 +87,7 @@ DB_PATH=../../data/benchmark.db PORT=8080 node servers/nodejs/server.js
 | `PORT` | `8080` |
 | `DB_PATH` | `../../data/benchmark.db` |
 
-## Critérios de aceite
+## Acceptance criteria
 
 All ACs from spec 0002 apply. Additional Node.js-specific ACs:
 
@@ -96,10 +96,10 @@ All ACs from spec 0002 apply. Additional Node.js-specific ACs:
 - [ ] AC3: Server starts and is ready to accept connections within 2 seconds
 - [ ] AC4: All spec 0002 ACs pass when tested against this server
 
-## Riscos
+## Risks
 
-| Risco | Probabilidade | Impacto | Mitigação |
+| Risk | Probability | Impact | Mitigation |
 |---|---|---|---|
-| `better-sqlite3` native addon fails to compile on `linux/arm64` | Média | Alto | Pre-build binaries are shipped for arm64; `npm ci` should handle it. Document fallback: `npm rebuild`. |
-| ESM + Fastify v5 has known compatibility issues | Baixa | Médio | Fastify 5 supports ESM natively; verified in official docs |
-| Node.js 24 drops a dependency API used by Fastify 5 | Baixa | Baixo | Pin exact Fastify version; test on Node 24 in CI |
+| `better-sqlite3` native addon fails to compile on `linux/arm64` | Medium | High | Pre-build binaries are shipped for arm64; `npm ci` should handle it. Document fallback: `npm rebuild`. |
+| ESM + Fastify v5 has known compatibility issues | Low | Medium | Fastify 5 supports ESM natively; verified in official docs |
+| Node.js 24 drops a dependency API used by Fastify 5 | Low | Low | Pin exact Fastify version; test on Node 24 in CI |

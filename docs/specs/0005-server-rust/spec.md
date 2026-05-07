@@ -11,27 +11,27 @@ blocks: ["0009"]
 
 # 0005 — Server: Rust
 
-## Contexto
+## Context
 
 Rust is one of the five languages under study. It is expected to achieve the lowest
 memory footprint and highest raw throughput due to its zero-cost abstractions and
 absence of a garbage collector. Its inclusion allows the study to establish an upper
 bound on what is achievable on the Pi 5.
 
-## Objetivo
+## Goal
 
 Implement the full API contract (spec 0002) in Rust using Axum 0.8.x as the HTTP
 framework and `sqlx` with the SQLite feature for database access.
 
-## Não-objetivos
+## Non-goals
 
 - Custom allocators or other performance micro-optimizations
 - Async connection pooling beyond sqlx defaults
 - Any endpoint beyond the four defined in spec 0002
 
-## Requisitos funcionais
+## Functional requirements
 
-| ID | Requisito |
+| ID | Requirement |
 |---|---|
 | RF1 | HTTP server using Axum 0.8.9 |
 | RF2 | Async runtime: Tokio (pulled transitively by Axum) |
@@ -41,7 +41,7 @@ framework and `sqlx` with the SQLite feature for database access.
 | RF6 | Single-process (default Tokio multi-thread runtime is acceptable) |
 | RF7 | Binary compiled with `--target aarch64-unknown-linux-gnu` for Pi deployment |
 
-## Contratos
+## Contracts
 
 ### Module layout
 
@@ -82,7 +82,7 @@ serde_json = "1"
 | `PORT` | `8080` |
 | `DB_PATH` | `../../data/benchmark.db` |
 
-## Critérios de aceite
+## Acceptance criteria
 
 All ACs from spec 0002 apply. Additional Rust-specific ACs:
 
@@ -93,10 +93,10 @@ All ACs from spec 0002 apply. Additional Rust-specific ACs:
 - [ ] AC5: `cargo test` passes (unit tests for handler logic)
 - [ ] AC6: All spec 0002 ACs pass when tested against this binary
 
-## Riscos
+## Risks
 
-| Risco | Probabilidade | Impacto | Mitigação |
+| Risk | Probability | Impact | Mitigation |
 |---|---|---|---|
-| Cross-linker `aarch64-unknown-linux-gnu` not available in CI | Média | Médio | Install `gcc-aarch64-linux-gnu` in CI; document in README |
-| `sqlx` compile-time query checking requires a live DB file | Média | Baixo | Use `SQLX_OFFLINE=true` with committed `sqlx-data.json` |
-| Axum API changes between 0.7 and 0.8 cause confusion | Baixa | Baixo | Pin exact version in `Cargo.toml`; 0.8.9 confirmed current |
+| Cross-linker `aarch64-unknown-linux-gnu` not available in CI | Medium | Medium | Install `gcc-aarch64-linux-gnu` in CI; document in README |
+| `sqlx` compile-time query checking requires a live DB file | Medium | Low | Use `SQLX_OFFLINE=true` with committed `sqlx-data.json` |
+| Axum API changes between 0.7 and 0.8 cause confusion | Low | Low | Pin exact version in `Cargo.toml`; 0.8.9 confirmed current |

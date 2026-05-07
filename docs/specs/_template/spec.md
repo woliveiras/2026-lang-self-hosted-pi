@@ -11,30 +11,30 @@ blocks: []
 
 # NNNN — Title
 
-## Contexto
+## Context
 
 Why does this spec exist? What problem, incident, or requirement motivated it?
 Link to proposals, issues, or prior art where relevant.
 
-## Objetivo
+## Goal
 
 One sentence. What this spec delivers when implemented.
 
-## Não-objetivos
+## Non-goals
 
 What is explicitly out of scope to prevent scope creep.
 
 - Not doing X
 - Not doing Y
 
-## Requisitos funcionais
+## Functional requirements
 
-| ID | Requisito |
+| ID | Requirement |
 |---|---|
 | RF1 | … |
 | RF2 | … |
 
-## Contratos
+## Contracts
 
 Concrete, copy-pasteable definitions. SQL DDL, HTTP request/response examples,
 data schemas. No prose — show the actual shape.
@@ -51,15 +51,15 @@ Content-Type: application/json
 {"id": 1, "name": "item-name", "created_at": "2026-01-01T00:00:00Z"}
 ```
 
-## Critérios de aceite
+## Acceptance criteria
 
 Binary checklist. Each item must be verifiable as pass/fail.
 
 - [ ] AC1: …
 - [ ] AC2: …
 
-## Riscos
+## Risks
 
-| Risco | Probabilidade | Impacto | Mitigação |
+| Risk | Probability | Impact | Mitigation |
 |---|---|---|---|
-| … | Baixa/Média/Alta | Baixo/Médio/Alto | … |
+| … | Low/Medium/High | Low/Medium/High | … |
