@@ -1,0 +1,89 @@
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
+
+DB_PATH = os.environ.get("DB_PATH", "../../data/benchmark.db")
+
+app = FastAPI()
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS items (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            name       TEXT    NOT NULL,
+            created_at TEXT    NOT NULL
+        )
+    """)
+    conn.commit()
+    return conn
+
+
+@contextmanager
+def db():
+    conn = get_conn()
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+class CreateItemRequest(BaseModel):
+    name: str | None = None
+
+
+@app.get("/items")
+def list_items():
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, name, created_at FROM items ORDER BY id ASC"
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+@app.get("/items/{item_id}")
+def get_item(item_id: int):
+    with db() as conn:
+        row = conn.execute(
+            "SELECT id, name, created_at FROM items WHERE id = ?", (item_id,)
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="not found")
+    return dict(row)
+
+
+@app.post("/items", status_code=201)
+def create_item(body: CreateItemRequest):
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name is required")
+    created_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO items (name, created_at) VALUES (?, ?)", (name, created_at)
+        )
+        item_id = cur.lastrowid
+    return {"id": item_id, "name": name, "created_at": created_at}
+
+
+@app.delete("/items/{item_id}", status_code=204)
+def delete_item(item_id: int):
+    with db() as conn:
+        cur = conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="not found")
+    return Response(status_code=204)
+
+
+# Override HTTPException handler to return {"error": "..."} instead of {"detail": "..."}
+@app.exception_handler(HTTPException)
+async def http_exception_handler(request: Request, exc: HTTPException):
+    return JSONResponse(status_code=exc.status_code, content={"error": exc.detail})

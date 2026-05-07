@@ -1,7 +1,7 @@
 ---
 number: "0006"
 slug: server-python
-status: Approved
+status: Implemented
 created: 2026-05-07
 updated: 2026-05-07
 owner: "@woliveiras"

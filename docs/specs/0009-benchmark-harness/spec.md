@@ -1,7 +1,7 @@
 ---
 number: "0009"
 slug: benchmark-harness
-status: Approved
+status: Implemented
 created: 2026-05-07
 updated: 2026-05-07
 owner: "@woliveiras"

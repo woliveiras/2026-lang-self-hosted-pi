@@ -3,6 +3,17 @@ servers/go/server
 servers/rust/target/
 servers/dotnet/publish/
 
+# .NET build artifacts
+servers/dotnet/bin/
+servers/dotnet/obj/
+
+# NuGet
+*.nuget.dgspec.json
+*.nuget.g.props
+*.nuget.g.targets
+project.assets.json
+project.nuget.cache
+
 # Python
 servers/python/.venv/
 __pycache__/

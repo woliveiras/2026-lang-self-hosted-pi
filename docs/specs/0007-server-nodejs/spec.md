@@ -1,7 +1,7 @@
 ---
 number: "0007"
 slug: server-nodejs
-status: Approved
+status: Implemented
 created: 2026-05-07
 updated: 2026-05-07
 owner: "@woliveiras"

@@ -1,0 +1,2 @@
+fastapi==0.115.12
+granian==2.3.0

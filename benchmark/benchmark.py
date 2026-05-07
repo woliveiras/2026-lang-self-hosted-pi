@@ -1,0 +1,693 @@
+#!/usr/bin/env python3
+"""
+benchmark.py — Benchmark harness for the 2026-lang-self-hosted-pi study.
+
+Orchestrates Go, Rust, Python, Node.js, and .NET HTTP servers on a
+Raspberry Pi 5, measures throughput/latency/RAM/CPU/startup, and writes
+results to a CSV file.
+
+Usage:
+    python3 benchmark/benchmark.py [OPTIONS]
+
+Options:
+    --runs INT       Measured runs per server (default: 30)
+    --warmup INT     Warmup runs to discard (default: 3)
+    --port INT       Port servers listen on (default: 8080)
+    --output PATH    Output CSV (default: data/benchmarks.csv)
+    --languages LIST Comma-separated subset: go,rust,python,nodejs,dotnet
+
+Requirements (on Pi):
+    sudo apt install wrk
+    All server binaries must be pre-built (make build-all).
+
+Note: RAM/CPU polling uses /proc on Linux. On macOS the harness falls back
+to `ps` so local testing and CI are supported.
+"""
+
+import argparse
+import csv
+import os
+import platform
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+
+REPO_ROOT = Path(__file__).parent.parent
+BENCHMARK_DIR = REPO_ROOT / "benchmark"
+SERVERS_DIR = REPO_ROOT / "servers"
+DATA_DIR = REPO_ROOT / "data"
+SETUP_DB_SCRIPT = BENCHMARK_DIR / "setup_db.py"
+WRK_LUA_SCRIPT = BENCHMARK_DIR / "wrk_post.lua"
+
+# ---------------------------------------------------------------------------
+# Constants
+# ---------------------------------------------------------------------------
+
+READINESS_TIMEOUT_S = 10       # RF11: fail if not ready within 10s
+READINESS_POLL_S = 0.25
+STOP_GRACE_S = 5               # SIGTERM grace period before SIGKILL
+RAM_POLL_INTERVAL_S = 0.1      # RF6: poll every 100 ms
+CPU_POLL_INTERVAL_S = 0.1      # RF7
+THERMAL_ZONE = Path("/sys/class/thermal/thermal_zone0/temp")
+THERMAL_DELTA_C = 5.0
+COOLDOWN_POLL_S = 5.0
+CPU_GOVERNOR_PATH = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+PI_MODEL_PATH = Path("/proc/device-tree/model")
+IS_LINUX = platform.system() == "Linux"
+
+# CSV column order (20 columns) — matches spec 0009 contract exactly
+CSV_FIELDNAMES = [
+    "run_id", "language", "run_number", "is_warmup",
+    "rps", "p50_ms", "p75_ms", "p90_ms", "p99_ms", "errors",
+    "ram_peak_mb", "cpu_avg_pct",
+    "startup_s", "binary_size_bytes",
+    "rps_per_mb",
+    "cpu_governor", "swap_mb", "pi_model", "kernel_version",
+    "timestamp_utc",
+]
+
+ALL_LANGUAGES = ["go", "rust", "python", "nodejs", "dotnet"]
+
+# ---------------------------------------------------------------------------
+# Server configurations
+# ---------------------------------------------------------------------------
+
+def _server_configs(port: int) -> dict:
+    """Return server config dict for each language."""
+    venv_bin = SERVERS_DIR / "python" / ".venv" / "bin"
+    return {
+        "go": {
+            "cmd": [str(SERVERS_DIR / "go" / "server")],
+            "env": {"PORT": str(port), "DB_PATH": str(DATA_DIR / "benchmark.db")},
+            "cwd": str(SERVERS_DIR / "go"),
+            "binary": SERVERS_DIR / "go" / "server",
+        },
+        "rust": {
+            "cmd": [str(SERVERS_DIR / "rust" / "target" / "release" / "server")],
+            "env": {"PORT": str(port), "DB_PATH": str(DATA_DIR / "benchmark.db")},
+            "cwd": str(SERVERS_DIR / "rust"),
+            "binary": SERVERS_DIR / "rust" / "target" / "release" / "server",
+        },
+        "python": {
+            "cmd": [
+                str(venv_bin / "granian"),
+                "--interface", "asgi",
+                "main:app",
+                "--host", "0.0.0.0",
+                "--port", str(port),
+                "--workers", "1",
+            ],
+            "env": {"PORT": str(port), "DB_PATH": str(DATA_DIR / "benchmark.db")},
+            "cwd": str(SERVERS_DIR / "python"),
+            "binary": venv_bin / "granian",
+        },
+        "nodejs": {
+            "cmd": ["node", "server.js"],
+            "env": {"PORT": str(port), "DB_PATH": str(DATA_DIR / "benchmark.db")},
+            "cwd": str(SERVERS_DIR / "nodejs"),
+            "binary": SERVERS_DIR / "nodejs" / "server.js",
+        },
+        "dotnet": {
+            "cmd": [str(SERVERS_DIR / "dotnet" / "publish" / "Server")],
+            "env": {
+                "PORT": str(port),
+                "DB_PATH": str(DATA_DIR / "benchmark.db"),
+                "ASPNETCORE_ENVIRONMENT": "Production",
+            },
+            "cwd": str(SERVERS_DIR / "dotnet"),
+            "binary": SERVERS_DIR / "dotnet" / "publish" / "Server",
+        },
+    }
+
+# ---------------------------------------------------------------------------
+# System info helpers
+# ---------------------------------------------------------------------------
+
+def _read_file_text(path: Path, default: str = "") -> str:
+    try:
+        return path.read_text().strip().rstrip("\x00")
+    except (FileNotFoundError, PermissionError, OSError):
+        return default
+
+
+def get_cpu_governor() -> str:
+    return _read_file_text(CPU_GOVERNOR_PATH, "unknown")
+
+
+def get_pi_model() -> str:
+    return _read_file_text(PI_MODEL_PATH, "unknown")
+
+
+def get_kernel_version() -> str:
+    try:
+        return subprocess.check_output(["uname", "-r"], text=True).strip()
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        return "unknown"
+
+
+def get_swap_mb() -> int:
+    """Return MB of swap currently in use (SwapTotal - SwapFree)."""
+    if not IS_LINUX:
+        return 0
+    try:
+        meminfo = Path("/proc/meminfo").read_text()
+        total = 0
+        free = 0
+        for line in meminfo.splitlines():
+            if line.startswith("SwapTotal:"):
+                total = int(line.split()[1])
+            elif line.startswith("SwapFree:"):
+                free = int(line.split()[1])
+        return (total - free) // 1024
+    except (FileNotFoundError, ValueError, OSError):
+        return 0
+
+
+def get_temperature_c() -> float:
+    """Read CPU temperature in Celsius."""
+    try:
+        return int(_read_file_text(THERMAL_ZONE, "0")) / 1000.0
+    except ValueError:
+        return 0.0
+
+# ---------------------------------------------------------------------------
+# Process metrics
+# ---------------------------------------------------------------------------
+
+def _read_proc_status_rss_kb(pid: int) -> int:
+    """Read VmRSS from /proc/<pid>/status in kB."""
+    try:
+        text = Path(f"/proc/{pid}/status").read_text()
+        for line in text.splitlines():
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1])
+    except (FileNotFoundError, ValueError, PermissionError):
+        pass
+    return 0
+
+
+def _read_ps_rss_kb(pid: int) -> int:
+    """Fallback: read RSS via ps (macOS/BSD compatible)."""
+    try:
+        out = subprocess.check_output(
+            ["ps", "-o", "rss=", "-p", str(pid)], text=True, stderr=subprocess.DEVNULL
+        )
+        return int(out.strip())
+    except (subprocess.CalledProcessError, ValueError, FileNotFoundError):
+        return 0
+
+
+def read_rss_kb(pid: int) -> int:
+    if IS_LINUX:
+        return _read_proc_status_rss_kb(pid)
+    return _read_ps_rss_kb(pid)
+
+
+# CPU usage via /proc/<pid>/stat (Linux) or ps (macOS)
+class _CpuSampler:
+    """Samples CPU usage for a given PID."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self._prev_proc: tuple[int, int] | None = None   # (utime+stime, total_cpu)
+        self._prev_total: int = 0
+
+    def _read_proc_stat(self) -> tuple[int, int] | None:
+        """Returns (proc_jiffies, total_jiffies) or None on error."""
+        try:
+            fields = Path(f"/proc/{self.pid}/stat").read_text().split()
+            proc_jiffies = int(fields[13]) + int(fields[14])  # utime + stime
+        except (FileNotFoundError, IndexError, ValueError):
+            return None
+        try:
+            cpu_fields = Path("/proc/stat").read_text().splitlines()[0].split()[1:]
+            total_jiffies = sum(int(x) for x in cpu_fields)
+        except (FileNotFoundError, ValueError, IndexError):
+            return None
+        return proc_jiffies, total_jiffies
+
+    def sample_pct(self) -> float:
+        """Return CPU usage % since last sample. 0.0 on first call or error."""
+        if IS_LINUX:
+            reading = self._read_proc_stat()
+            if reading is None:
+                return 0.0
+            proc, total = reading
+            if self._prev_proc is None:
+                self._prev_proc = (proc, total)
+                return 0.0
+            d_proc = proc - self._prev_proc[0]
+            d_total = total - self._prev_proc[1]
+            self._prev_proc = (proc, total)
+            if d_total == 0:
+                return 0.0
+            return min(100.0 * d_proc / d_total, 100.0)
+        else:
+            try:
+                out = subprocess.check_output(
+                    ["ps", "-o", "%cpu=", "-p", str(self.pid)],
+                    text=True, stderr=subprocess.DEVNULL,
+                )
+                return float(out.strip())
+            except (subprocess.CalledProcessError, ValueError, FileNotFoundError):
+                return 0.0
+
+# ---------------------------------------------------------------------------
+# RAM/CPU poller (background thread during wrk)
+# ---------------------------------------------------------------------------
+
+class _MetricsPoller:
+    """Background thread that polls RAM and CPU during the wrk window."""
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        self.peak_rss_kb: int = 0
+        self.cpu_samples: list[float] = []
+        self._stop = threading.Event()
+        self._sampler = _CpuSampler(pid)
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=STOP_GRACE_S)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            rss = read_rss_kb(self.pid)
+            if rss > self.peak_rss_kb:
+                self.peak_rss_kb = rss
+            cpu = self._sampler.sample_pct()
+            if cpu > 0:
+                self.cpu_samples.append(cpu)
+            time.sleep(RAM_POLL_INTERVAL_S)
+
+    @property
+    def ram_peak_mb(self) -> float:
+        return self.peak_rss_kb / 1024.0
+
+    @property
+    def cpu_avg_pct(self) -> float:
+        if not self.cpu_samples:
+            return 0.0
+        return sum(self.cpu_samples) / len(self.cpu_samples)
+
+# ---------------------------------------------------------------------------
+# Server lifecycle
+# ---------------------------------------------------------------------------
+
+def _check_binary(config: dict, language: str) -> None:
+    """Exit non-zero if binary is missing. (RF11 / AC5)"""
+    binary: Path = config["binary"]
+    if not binary.exists():
+        print(f"[ERROR] Binary not found for '{language}': {binary}", file=sys.stderr)
+        sys.exit(1)
+
+
+def start_server(
+    config: dict, language: str, port: int
+) -> tuple["subprocess.Popen[bytes]", float]:
+    """
+    Start the server and wait for readiness.
+    Returns (process, startup_seconds).
+    Exits non-zero if server not ready within READINESS_TIMEOUT_S. (RF11)
+    """
+    env = {**os.environ, **config.get("env", {})}
+    cwd = config.get("cwd")
+
+    t_start = time.monotonic()
+    try:
+        proc = subprocess.Popen(
+            config["cmd"],
+            env=env,
+            cwd=cwd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        print(
+            f"[ERROR] Failed to start '{language}' server: {exc}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    readiness_url = f"http://127.0.0.1:{port}/items"
+    deadline = time.monotonic() + READINESS_TIMEOUT_S
+
+    while time.monotonic() < deadline:
+        try:
+            result = subprocess.run(
+                ["curl", "-sf", "-o", "/dev/null", "-w", "%{http_code}", readiness_url],
+                capture_output=True, text=True, timeout=2,
+            )
+            if result.stdout.strip() == "200":
+                startup_s = time.monotonic() - t_start
+                return proc, startup_s
+        except (subprocess.TimeoutExpired, FileNotFoundError):
+            pass
+        if proc.poll() is not None:
+            print(
+                f"[ERROR] '{language}' server exited early (code {proc.returncode})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        time.sleep(READINESS_POLL_S)
+
+    proc.kill()
+    proc.wait()
+    print(
+        f"[ERROR] '{language}' server did not respond within {READINESS_TIMEOUT_S}s",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+
+def stop_server(proc: "subprocess.Popen[bytes]") -> None:
+    """Send SIGTERM, wait, then SIGKILL if needed. (RF12 / AC10)"""
+    if proc.poll() is not None:
+        return
+    try:
+        proc.send_signal(signal.SIGTERM)
+        proc.wait(timeout=STOP_GRACE_S)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+
+# ---------------------------------------------------------------------------
+# Thermal cooldown (RF4)
+# ---------------------------------------------------------------------------
+
+def thermal_cooldown(baseline_c: float) -> None:
+    """Block until temperature drops to within THERMAL_DELTA_C of baseline."""
+    if not IS_LINUX:
+        return
+    threshold = baseline_c + THERMAL_DELTA_C
+    while True:
+        current = get_temperature_c()
+        if current <= threshold:
+            return
+        print(
+            f"  [cooldown] {current:.1f}°C > {threshold:.1f}°C — waiting {COOLDOWN_POLL_S:.0f}s...",
+            flush=True,
+        )
+        time.sleep(COOLDOWN_POLL_S)
+
+# ---------------------------------------------------------------------------
+# wrk integration (RF5)
+# ---------------------------------------------------------------------------
+
+_WRK_THREADS = 4
+_WRK_CONNECTIONS = 50
+_WRK_DURATION = "30s"
+
+
+def _parse_wrk_output(output: str) -> dict:
+    """
+    Parse wrk -L stdout.
+    Returns rps, p50_ms, p75_ms, p90_ms, p99_ms, errors.
+    """
+    result = {"rps": 0.0, "p50_ms": 0.0, "p75_ms": 0.0, "p90_ms": 0.0, "p99_ms": 0.0, "errors": 0}
+
+    m = re.search(r"Requests/sec:\s+([\d.]+)", output)
+    if m:
+        result["rps"] = float(m.group(1))
+
+    # wrk -L percentile table: "  50.000%   1.23ms" or "  50.000%   1.23s"
+    for m in re.finditer(r"\s+([\d.]+)%\s+([\d.]+)(ms|s|us)", output):
+        pct = float(m.group(1))
+        val = float(m.group(2))
+        unit = m.group(3)
+        ms = val / 1000.0 if unit == "us" else val * 1000.0 if unit == "s" else val
+        if abs(pct - 50.0) < 0.5:
+            result["p50_ms"] = ms
+        elif abs(pct - 75.0) < 0.5:
+            result["p75_ms"] = ms
+        elif abs(pct - 90.0) < 0.5:
+            result["p90_ms"] = ms
+        elif abs(pct - 99.0) < 0.5:
+            result["p99_ms"] = ms
+
+    # Non-2xx or socket errors
+    m = re.search(r"Non-2xx or 3xx responses:\s+(\d+)", output)
+    if m:
+        result["errors"] += int(m.group(1))
+    m = re.search(r"Socket errors: connect (\d+), read (\d+), write (\d+), timeout (\d+)", output)
+    if m:
+        result["errors"] += sum(int(x) for x in m.groups())
+
+    return result
+
+
+def run_wrk(port: int) -> dict:
+    """Run wrk and return parsed metrics."""
+    url = f"http://127.0.0.1:{port}/items"
+    cmd = [
+        "wrk",
+        f"-t{_WRK_THREADS}",
+        f"-c{_WRK_CONNECTIONS}",
+        f"-d{_WRK_DURATION}",
+        "-L",
+        "-s", str(WRK_LUA_SCRIPT),
+        url,
+    ]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        return _parse_wrk_output(out.stdout)
+    except subprocess.TimeoutExpired:
+        print("  [WARNING] wrk timed out", flush=True)
+    except FileNotFoundError:
+        print("  [ERROR] wrk not found — install with: sudo apt install wrk", flush=True)
+    return {"rps": 0.0, "p50_ms": 0.0, "p75_ms": 0.0, "p90_ms": 0.0, "p99_ms": 0.0, "errors": 0}
+
+# ---------------------------------------------------------------------------
+# Binary size (RF9)
+# ---------------------------------------------------------------------------
+
+def get_binary_size_bytes(config: dict) -> int:
+    binary: Path = config["binary"]
+    try:
+        return binary.stat().st_size
+    except (FileNotFoundError, OSError):
+        return 0
+
+# ---------------------------------------------------------------------------
+# Database re-seed (RF2)
+# ---------------------------------------------------------------------------
+
+def reseed_db() -> None:
+    result = subprocess.run(
+        [sys.executable, str(SETUP_DB_SCRIPT)],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        print(f"[ERROR] setup_db.py failed:\n{result.stderr}", file=sys.stderr)
+        sys.exit(1)
+
+# ---------------------------------------------------------------------------
+# CSV output (RF10)
+# ---------------------------------------------------------------------------
+
+def ensure_csv(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.exists():
+        with open(path, "w", newline="") as f:
+            csv.DictWriter(f, fieldnames=CSV_FIELDNAMES).writeheader()
+        print(f"[info] Created {path}", flush=True)
+
+
+def append_row(path: Path, row: dict) -> None:
+    with open(path, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDNAMES, extrasaction="ignore")
+        writer.writerow({k: row.get(k, "") for k in CSV_FIELDNAMES})
+
+# ---------------------------------------------------------------------------
+# Single run (one language, one run_number)
+# ---------------------------------------------------------------------------
+
+def execute_run(
+    language: str,
+    config: dict,
+    run_number: int,
+    is_warmup: bool,
+    port: int,
+    output_csv: Path,
+    system_info: dict,
+) -> None:
+    """Execute one benchmark run and append result to CSV."""
+    run_id = str(uuid.uuid4())
+    timestamp_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    label = "warmup" if is_warmup else f"run {run_number}"
+    print(f"  [{language}] {label} — seeding DB...", flush=True)
+    reseed_db()
+
+    print(f"  [{language}] {label} — starting server...", flush=True)
+    proc, startup_s = start_server(config, language, port)
+    pid = proc.pid
+    print(f"  [{language}] {label} — ready in {startup_s:.3f}s (pid={pid})", flush=True)
+
+    binary_size_bytes = get_binary_size_bytes(config)
+
+    # Start metrics poller
+    poller = _MetricsPoller(pid)
+    poller.start()
+
+    # Run wrk
+    print(f"  [{language}] {label} — running wrk...", flush=True)
+    wrk = run_wrk(port)
+
+    # Stop metrics poller
+    poller.stop()
+    ram_peak_mb = poller.ram_peak_mb
+    cpu_avg_pct = poller.cpu_avg_pct
+
+    print(
+        f"  [{language}] {label} — "
+        f"rps={wrk['rps']:.0f} p50={wrk['p50_ms']:.1f}ms p99={wrk['p99_ms']:.1f}ms "
+        f"RAM={ram_peak_mb:.1f}MB CPU={cpu_avg_pct:.1f}%",
+        flush=True,
+    )
+
+    # Stop server (RF12)
+    stop_server(proc)
+
+    # Derived metrics
+    rps_per_mb = wrk["rps"] / ram_peak_mb if ram_peak_mb > 0 else 0.0
+
+    row = {
+        "run_id": run_id,
+        "language": language,
+        "run_number": run_number,
+        "is_warmup": str(is_warmup).lower(),
+        "rps": round(wrk["rps"], 2),
+        "p50_ms": round(wrk["p50_ms"], 3),
+        "p75_ms": round(wrk["p75_ms"], 3),
+        "p90_ms": round(wrk["p90_ms"], 3),
+        "p99_ms": round(wrk["p99_ms"], 3),
+        "errors": wrk["errors"],
+        "ram_peak_mb": round(ram_peak_mb, 2),
+        "cpu_avg_pct": round(cpu_avg_pct, 2),
+        "startup_s": round(startup_s, 4),
+        "binary_size_bytes": binary_size_bytes,
+        "rps_per_mb": round(rps_per_mb, 4),
+        **system_info,
+        "timestamp_utc": timestamp_utc,
+    }
+
+    append_row(output_csv, row)
+
+# ---------------------------------------------------------------------------
+# Main orchestration
+# ---------------------------------------------------------------------------
+
+def build_run_plan(
+    languages: list[str], runs: int, warmup: int
+) -> list[tuple[str, int, bool]]:
+    """
+    Returns list of (language, run_number, is_warmup).
+    Warmup runs come first (run_number 1..warmup, is_warmup=True).
+    Measured runs (run_number 1..runs, is_warmup=False) are randomized
+    across languages to reduce position bias (RF3).
+    """
+    import random
+    plan: list[tuple[str, int, bool]] = []
+
+    # Warmup first for each language (not shuffled — consistent ordering)
+    for lang in languages:
+        for i in range(1, warmup + 1):
+            plan.append((lang, i, True))
+
+    # Measured runs shuffled
+    measured: list[tuple[str, int, bool]] = []
+    for lang in languages:
+        for i in range(1, runs + 1):
+            measured.append((lang, i, False))
+    random.shuffle(measured)
+    plan.extend(measured)
+
+    return plan
+
+
+def run_all(args: argparse.Namespace) -> None:
+    output_csv = Path(args.output)
+    languages: list[str] = [l.strip() for l in args.languages.split(",") if l.strip()]
+    configs = _server_configs(args.port)
+
+    # Validate all binaries exist before starting (AC5)
+    for lang in languages:
+        _check_binary(configs[lang], lang)
+
+    ensure_csv(output_csv)
+
+    # Collect static system info once
+    system_info = {
+        "cpu_governor": get_cpu_governor(),
+        "swap_mb": get_swap_mb(),
+        "pi_model": get_pi_model(),
+        "kernel_version": get_kernel_version(),
+    }
+    print(f"[info] System: governor={system_info['cpu_governor']} "
+          f"swap={system_info['swap_mb']}MB "
+          f"model={system_info['pi_model']!r} "
+          f"kernel={system_info['kernel_version']}", flush=True)
+
+    baseline_temp = get_temperature_c()
+    print(f"[info] Baseline temperature: {baseline_temp:.1f}°C", flush=True)
+
+    plan = build_run_plan(languages, args.runs, args.warmup)
+    total = len(plan)
+    print(f"[info] Planned {total} runs ({args.warmup} warmup + {args.runs} measured per language × {len(languages)} languages)", flush=True)
+
+    for i, (lang, run_number, is_warmup) in enumerate(plan, 1):
+        print(f"\n[{i}/{total}] {lang} run_number={run_number} warmup={is_warmup}", flush=True)
+        execute_run(
+            language=lang,
+            config=configs[lang],
+            run_number=run_number,
+            is_warmup=is_warmup,
+            port=args.port,
+            output_csv=output_csv,
+            system_info=system_info,
+        )
+        # Thermal cooldown between runs (RF4)
+        thermal_cooldown(baseline_temp)
+
+    print(f"\n[done] Results written to {output_csv}", flush=True)
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Benchmark harness for 2026-lang-self-hosted-pi",
+    )
+    parser.add_argument("--runs", type=int, default=30,
+                        help="Number of measured runs per server (default: 30)")
+    parser.add_argument("--warmup", type=int, default=3,
+                        help="Number of warmup runs to discard (default: 3)")
+    parser.add_argument("--port", type=int, default=8080,
+                        help="Port servers listen on (default: 8080)")
+    parser.add_argument("--output", default=str(DATA_DIR / "benchmarks.csv"),
+                        help="Output CSV path (default: data/benchmarks.csv)")
+    parser.add_argument("--languages",
+                        default=",".join(ALL_LANGUAGES),
+                        help=f"Comma-separated languages to run (default: {','.join(ALL_LANGUAGES)})")
+    return parser.parse_args()
+
+
+if __name__ == "__main__":
+    args = parse_args()
+    run_all(args)
