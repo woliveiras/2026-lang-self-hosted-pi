@@ -2,7 +2,7 @@ mod db;
 mod handlers;
 
 use axum::{
-    routing::{delete, get, post},
+    routing::get,
     Router,
 };
 use std::env;
