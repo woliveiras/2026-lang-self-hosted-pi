@@ -1,0 +1,6 @@
+[tools]
+go     = "1.26.2"
+rust   = "1.95.0"
+python = "3.13"
+node   = "24"
+dotnet = "10"
