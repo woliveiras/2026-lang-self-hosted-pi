@@ -29,22 +29,22 @@ Numbering is immutable: once a number is assigned it is never reused.
 
 | # | Spec | Status | Depends on | Blocks |
 |---|---|---|---|---|
-| [0001](./0001-monorepo-scaffold/spec.md) | Monorepo Scaffold | Draft | — | 0003–0009 |
-| [0002](./0002-api-contract/spec.md) | API Contract | Draft | — | 0003–0009 |
-| [0003](./0003-sqlite-setup/spec.md) | SQLite Setup | Draft | 0001, 0002 | 0004–0009 |
+| [0001](./0001-monorepo-scaffold/spec.md) | Monorepo Scaffold | Approved | — | 0003–0009 |
+| [0002](./0002-api-contract/spec.md) | API Contract | Approved | — | 0003–0009 |
+| [0003](./0003-sqlite-setup/spec.md) | SQLite Setup | Approved | 0001, 0002 | 0004–0009 |
 
 ## Server Implementations
 
 | # | Spec | Status | Depends on | Blocks |
 |---|---|---|---|---|
-| [0004](./0004-server-go/spec.md) | Server: Go | Draft | 0001, 0002, 0003 | 0009 |
-| [0005](./0005-server-rust/spec.md) | Server: Rust | Draft | 0001, 0002, 0003 | 0009 |
-| [0006](./0006-server-python/spec.md) | Server: Python | Draft | 0001, 0002, 0003 | 0009 |
-| [0007](./0007-server-nodejs/spec.md) | Server: Node.js | Draft | 0001, 0002, 0003 | 0009 |
-| [0008](./0008-server-dotnet/spec.md) | Server: .NET | Draft | 0001, 0002, 0003 | 0009 |
+| [0004](./0004-server-go/spec.md) | Server: Go | Approved | 0001, 0002, 0003 | 0009 |
+| [0005](./0005-server-rust/spec.md) | Server: Rust | Approved | 0001, 0002, 0003 | 0009 |
+| [0006](./0006-server-python/spec.md) | Server: Python | Approved | 0001, 0002, 0003 | 0009 |
+| [0007](./0007-server-nodejs/spec.md) | Server: Node.js | Approved | 0001, 0002, 0003 | 0009 |
+| [0008](./0008-server-dotnet/spec.md) | Server: .NET | Approved | 0001, 0002, 0003 | 0009 |
 
 ## Benchmark
 
 | # | Spec | Status | Depends on | Blocks |
 |---|---|---|---|---|
-| [0009](./0009-benchmark-harness/spec.md) | Benchmark Harness | Draft | 0001, 0004–0008 | — |
+| [0009](./0009-benchmark-harness/spec.md) | Benchmark Harness | Approved | 0001, 0004–0008 | — |

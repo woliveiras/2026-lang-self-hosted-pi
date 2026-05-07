@@ -1,7 +1,7 @@
 ---
 number: "0008"
 slug: server-dotnet
-status: Draft
+status: Approved
 created: 2026-05-07
 updated: 2026-05-07
 owner: "@woliveiras"
