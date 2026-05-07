@@ -29,9 +29,9 @@ Numbering is immutable: once a number is assigned it is never reused.
 
 | # | Spec | Status | Depends on | Blocks |
 |---|---|---|---|---|
-| [0001](./0001-monorepo-scaffold/spec.md) | Monorepo Scaffold | Approved | — | 0003–0009 |
+| [0001](./0001-monorepo-scaffold/spec.md) | Monorepo Scaffold | Implemented | — | 0003–0009 |
 | [0002](./0002-api-contract/spec.md) | API Contract | Approved | — | 0003–0009 |
-| [0003](./0003-sqlite-setup/spec.md) | SQLite Setup | Approved | 0001, 0002 | 0004–0009 |
+| [0003](./0003-sqlite-setup/spec.md) | SQLite Setup | Implemented | 0001, 0002 | 0004–0009 |
 
 ## Server Implementations
 
