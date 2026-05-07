@@ -23,6 +23,7 @@ build-dotnet:
 	cd servers/dotnet && dotnet publish -c Release \
 		-r linux-arm64 --self-contained true \
 		-p:PublishAot=true \
+		-p:StripSymbols=false \
 		-o publish
 
 # ── Database ───────────────────────────────────────────────────────────────
