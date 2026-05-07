@@ -38,10 +38,10 @@ Numbering is immutable: once a number is assigned it is never reused.
 | # | Spec | Status | Depends on | Blocks |
 |---|---|---|---|---|
 | [0004](./0004-server-go/spec.md) | Server: Go | Implemented | 0001, 0002, 0003 | 0009 |
-| [0005](./0005-server-rust/spec.md) | Server: Rust | In Progress | 0001, 0002, 0003 | 0009 |
+| [0005](./0005-server-rust/spec.md) | Server: Rust | Implemented | 0001, 0002, 0003 | 0009 |
 | [0006](./0006-server-python/spec.md) | Server: Python | Implemented | 0001, 0002, 0003 | 0009 |
 | [0007](./0007-server-nodejs/spec.md) | Server: Node.js | Implemented | 0001, 0002, 0003 | 0009 |
-| [0008](./0008-server-dotnet/spec.md) | Server: .NET | In Progress | 0001, 0002, 0003 | 0009 |
+| [0008](./0008-server-dotnet/spec.md) | Server: .NET | Implemented | 0001, 0002, 0003 | 0009 |
 
 ## Benchmark
 
