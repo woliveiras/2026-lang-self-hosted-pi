@@ -1,53 +1,216 @@
 # Language Runtime Efficiency on Self-Hosted ARM Hardware
 
 A reproducible benchmark study comparing Go, Rust, Python, Node.js, and .NET on a
-Raspberry Pi 5 (arm64), measuring throughput, latency, RAM footprint, CPU usage,
-startup time, and binary size across a shared CRUD HTTP API backed by SQLite.
+Raspberry Pi 5 (ARM64), measuring throughput, latency, RAM footprint, startup time,
+binary size, and energy consumption across a shared CRUD HTTP API backed by SQLite.
 
 ## Research questions
 
-1. Which language runtime delivers the highest requests-per-second per MB of RAM?
-2. What is the latency profile (p50/p90/p99) of each server under 50 concurrent connections?
-3. How do startup time and binary size differ across languages?
-4. What is the CPU efficiency (rps per % CPU) of each runtime?
-
-## Prerequisites
-
-| Tool | Version | Install |
-|---|---|---|
-| mise | latest | `brew install mise` |
-| Go | 1.26.2 | via `mise install` |
-| Rust | 1.95.0 | via `mise install` |
-| Python | 3.13 | via `mise install` |
-| Node.js | 24 | via `mise install` |
-| .NET | 10 | via `mise install` |
-| wrk | any | `sudo apt install wrk` (Pi only) |
-
-## Quick start
-
-```bash
-# 1. Install all toolchains
-mise install
-
-# 2. Verify environment
-make check-env
-
-# 3. Build all server binaries (cross-compiled for linux/arm64)
-make build-all
-
-# 4. Copy binaries to Pi, then on the Pi:
-make setup-db
-python3 benchmark/benchmark.py --runs 30 --warmup 3
-```
+- **RQ1** — What is the RAM footprint (idle and under load) of each runtime on ARM64?
+- **RQ2** — What is the throughput-to-RAM ratio (req/s per MB) for each runtime?
+- **RQ3** — How do startup time and binary size compare across languages?
+- **RQ4** — Is there a statistically significant difference in energy per request?
 
 ## Repository structure
 
 ```
 servers/
-  go/         Go server (net/http + modernc sqlite)
-  rust/       Rust server (Axum + sqlx)
-  python/     Python server (FastAPI + granian)
-  nodejs/     Node.js server (Fastify + better-sqlite3)
+  go/           Go server (net/http + modernc sqlite)
+  rust/         Rust server (Axum + sqlx)
+  python/       Python server (FastAPI + granian)
+  nodejs/       Node.js server (Fastify + better-sqlite3)
+  dotnet/       .NET 10 server (Minimal APIs + Kestrel, Native AOT)
+benchmark/
+  benchmark.py  Benchmark harness (orchestrates all servers, writes CSV)
+  setup_db.py   Creates and seeds the SQLite database (1000 rows)
+  wrk_post.lua  wrk Lua script for POST /items
+analysis/
+  analyze.py    Statistical analysis + plots (pandas, scipy, matplotlib)
+data/
+  benchmarks.csv  Collected results (generated, not committed)
+docs/specs/     Spec-driven development specs (0001–0009)
+```
+
+---
+
+## A — Local validation on macOS (pipeline check only)
+
+> Data produced here is **not valid for the paper**. Use this to validate the
+> harness before running on the Raspberry Pi.
+
+### Prerequisites
+
+```bash
+# 1. wrk (load generator)
+brew install wrk
+
+# 2. Rust (if not installed)
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# 3. All other toolchains via mise
+brew install mise && mise install
+```
+
+### Run
+
+```bash
+# Build for native macOS (no cross-compilation)
+make build-local
+
+# Seed the database
+make setup-db
+
+# Pilot: 2 runs, no warmup, go + nodejs only (fast)
+python3 benchmark/benchmark.py --runs 2 --warmup 0 --languages go,nodejs
+
+# Check the output
+cat data/benchmarks.csv
+```
+
+Expected: CSV file with 2 rows per language, all columns populated. RPS and RAM
+values will differ from Pi results — that is expected.
+
+---
+
+## B — Full data collection on Raspberry Pi 5
+
+### Hardware setup
+
+1. Flash Raspberry Pi OS Lite 64-bit (headless) to a microSD or USB SSD.
+2. Boot, enable SSH, connect to local network.
+3. Clone this repository on the Pi:
+   ```bash
+   git clone https://github.com/woliveiras/2026-lang-self-hosted-pi
+   cd 2026-lang-self-hosted-pi
+   ```
+
+### System isolation (run once per session)
+
+```bash
+# CPU governor: performance
+sudo apt install cpufrequtils
+sudo cpufreq-set -g performance
+
+# Disable swap
+sudo swapoff -a
+
+# Stop non-essential services
+sudo systemctl stop bluetooth avahi-daemon triggerhappy
+```
+
+### Install tools on the Pi
+
+```bash
+sudo apt update && sudo apt install -y wrk curl python3 python3-venv
+
+# Node.js 24
+curl -fsSL https://deb.nodesource.com/setup_24.x | sudo bash -
+sudo apt install -y nodejs
+
+# .NET 10
+wget https://dot.net/v1/dotnet-install.sh && bash dotnet-install.sh --channel 10.0
+echo 'export PATH=$PATH:$HOME/.dotnet' >> ~/.bashrc && source ~/.bashrc
+
+# Go 1.26.2
+wget https://go.dev/dl/go1.26.2.linux-arm64.tar.gz
+sudo tar -C /usr/local -xzf go1.26.2.linux-arm64.tar.gz
+echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc && source ~/.bashrc
+
+# Rust
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+source ~/.cargo/env
+```
+
+### Build all servers
+
+```bash
+make build-all
+```
+
+### Seed the database
+
+```bash
+make setup-db
+```
+
+### Pilot run (validate pipeline — 5 runs, 1 warmup)
+
+```bash
+python3 benchmark/benchmark.py --runs 5 --warmup 1 --languages go
+cat data/benchmarks.csv
+```
+
+### Full collection — RQ1–RQ3 (no power meter)
+
+```bash
+python3 benchmark/benchmark.py --runs 30 --warmup 3
+```
+
+### Full collection — RQ4 (with UM25C power meter via Bluetooth)
+
+```bash
+# Pair the UM25C
+bluetoothctl
+# Inside bluetoothctl: scan on → pair <MAC> → trust <MAC> → connect <MAC> → exit
+
+sudo rfcomm bind 0 <MAC_ADDRESS_OF_UM25C>
+
+python3 benchmark/benchmark.py --runs 30 --warmup 3 \
+    --power-meter-port /dev/rfcomm0
+```
+
+---
+
+## C — Statistical analysis
+
+```bash
+# Install analysis dependencies
+pip install pandas scipy matplotlib scikit-posthocs
+
+# Run analysis (reads data/benchmarks.csv, writes analysis/plots/)
+python3 analysis/analyze.py
+
+# Custom CSV path or output directory
+python3 analysis/analyze.py --csv data/benchmarks.csv --output-dir analysis/plots
+```
+
+Output files in `analysis/plots/`:
+- `descriptive_stats.csv` — mean, SD, median, IQR per metric per language
+- `normality_tests.csv` — Shapiro-Wilk results
+- `kruskal_wallis.csv` — omnibus H test per metric
+- `dunn_<metric>.csv` — Dunn post-hoc (Bonferroni corrected)
+- `cohens_d_<metric>.csv` — pairwise effect sizes
+- `spearman_rps_energy.csv` — RPS vs energy correlation (RQ4)
+- `scatter_rps_vs_ram.png` — efficiency frontier plot
+- `bar_rps.png`, `bar_ram_peak_mb.png`, `bar_startup_s.png`, `bar_rps_per_mb.png`, `bar_p99_ms.png`
+
+---
+
+## D — Build the paper (LaTeX)
+
+```bash
+cd ../research/papers/2026-lang-self-hosted-pi
+pdflatex paper.tex && pdflatex paper.tex && open paper.pdf
+```
+
+---
+
+## Makefile targets
+
+| Target | Description |
+|---|---|
+| `make build-all` | Cross-compile all servers for `linux/arm64` (for Pi) |
+| `make build-local` | Build for native macOS (pipeline validation only) |
+| `make setup-db` | Create and seed `data/benchmark.db` with 1000 rows |
+| `make clean` | Remove all build artifacts and generated data |
+| `make check-env` | Verify required tools are installed |
+
+---
+
+## Related
+
+- [docs/specs/README.md](docs/specs/README.md) — Spec index (0001–0009)
+- [research/papers/2026-lang-self-hosted-pi/study_design.md](../research/papers/2026-lang-self-hosted-pi/study_design.md) — Full research plan and methodology
   dotnet/     .NET server (ASP.NET Core Minimal API, Native AOT)
 benchmark/
   benchmark.py    Orchestrator harness
