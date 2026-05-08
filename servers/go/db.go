@@ -20,6 +20,11 @@ func openDB() (*sql.DB, error) {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
 
+	// SQLite only supports one writer at a time. Limiting the pool to a single
+	// connection serialises all writes and eliminates SQLITE_BUSY entirely.
+	// WAL mode still benefits reads (concurrent with the writer).
+	db.SetMaxOpenConns(1)
+
 	// WAL mode allows concurrent reads during writes and reduces SQLITE_BUSY
 	// errors under load. busy_timeout lets writers retry for up to 5s before
 	// returning an error, which is critical for the benchmark's 50-connection load.
