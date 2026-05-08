@@ -1,7 +1,8 @@
 .PHONY: build-all build-go build-rust build-python build-nodejs build-dotnet \
+        build-local build-local-go build-local-rust build-local-dotnet \
         setup-db clean check-env
 
-# ── Build all servers ──────────────────────────────────────────────────────
+# ── Build all servers (cross-compile for Raspberry Pi — linux/arm64) ───────
 build-all: build-go build-rust build-python build-nodejs build-dotnet
 
 build-go:
@@ -24,6 +25,21 @@ build-dotnet:
 		-r linux-arm64 --self-contained true \
 		-p:PublishAot=true \
 		-p:StripSymbols=false \
+		-o publish
+
+# ── Build for local machine (macOS — pipeline validation only) ─────────────
+# Data produced is NOT valid for the paper. Use only to validate the harness.
+build-local: build-local-go build-local-rust build-python build-nodejs build-local-dotnet
+
+build-local-go:
+	cd servers/go && CGO_ENABLED=0 go build -ldflags="-s -w" -o server .
+
+build-local-rust:
+	cd servers/rust && cargo build --release
+
+build-local-dotnet:
+	cd servers/dotnet && dotnet publish -c Release \
+		--self-contained false \
 		-o publish
 
 # ── Database ───────────────────────────────────────────────────────────────
