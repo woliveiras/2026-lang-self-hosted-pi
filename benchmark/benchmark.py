@@ -65,13 +65,18 @@ CPU_GOVERNOR_PATH = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
 PI_MODEL_PATH = Path("/proc/device-tree/model")
 IS_LINUX = platform.system() == "Linux"
 
-# CSV column order (20 columns) — matches spec 0009 contract exactly
+# Power meter (disabled by default; enable with --power-meter-port /dev/ttyUSB0)
+POWER_METER_BAUD_DEFAULT = 9600
+POWER_METER_SAMPLE_INTERVAL_S = 1.0   # sample every 1s during wrk window
+
+# CSV column order (22 columns) — 20 spec columns + avg_power_w + energy_per_req_mj
 CSV_FIELDNAMES = [
     "run_id", "language", "run_number", "is_warmup",
     "rps", "p50_ms", "p75_ms", "p90_ms", "p99_ms", "errors",
     "ram_peak_mb", "cpu_avg_pct",
     "startup_s", "binary_size_bytes",
     "rps_per_mb",
+    "avg_power_w", "energy_per_req_mj",
     "cpu_governor", "swap_mb", "pi_model", "kernel_version",
     "timestamp_utc",
 ]
@@ -211,6 +216,98 @@ def read_rss_kb(pid: int) -> int:
     if IS_LINUX:
         return _read_proc_status_rss_kb(pid)
     return _read_ps_rss_kb(pid)
+
+
+# ---------------------------------------------------------------------------
+# Power meter (optional, RQ4)
+# ---------------------------------------------------------------------------
+
+class PowerMeter:
+    """
+    Optional USB power meter interface via pyserial.
+    Tested with UM25C / UM34C (RDTech) at 9600 baud.
+    Enable by passing --power-meter-port /dev/ttyUSB0 at the CLI.
+    When disabled (default), all energy fields are 0.0.
+
+    To adapt for a different meter, override read_watts() with your
+    meter's serial protocol.
+    """
+
+    def __init__(self, port: str, baud: int = POWER_METER_BAUD_DEFAULT):
+        self._enabled = False
+        self._ser = None
+        try:
+            import serial  # pyserial
+            self._ser = serial.Serial(port, baud, timeout=1)
+            self._enabled = True
+            print(f"[info] Power meter connected at {port} ({baud} baud)", flush=True)
+        except ImportError:
+            print(
+                "[WARNING] pyserial not installed — energy measurements disabled.\n"
+                "          Install with: pip install pyserial",
+                flush=True,
+            )
+        except Exception as exc:
+            print(f"[WARNING] Could not open power meter at {port}: {exc}", flush=True)
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled and self._ser is not None
+
+    def read_watts(self) -> float:
+        """Return current power draw in Watts. Returns 0.0 if unavailable."""
+        if not self.enabled:
+            return 0.0
+        try:
+            # UM25C/UM34C protocol: send 0xF0, receive 130-byte response.
+            # Bytes 4-5 (big-endian): power in mW.
+            # Adjust parsing for your specific meter model if needed.
+            self._ser.write(b"\xf0")
+            time.sleep(0.05)
+            data = self._ser.read(130)
+            if len(data) >= 6:
+                mw = int.from_bytes(data[4:6], "big")
+                return mw / 1000.0
+        except Exception:
+            pass
+        return 0.0
+
+    def close(self) -> None:
+        if self._ser is not None:
+            try:
+                self._ser.close()
+            except Exception:
+                pass
+
+
+class _PowerSampler:
+    """Background thread that samples power at regular intervals during the wrk window."""
+
+    def __init__(self, meter: PowerMeter):
+        self._meter = meter
+        self._samples: list[float] = []
+        self._stop = threading.Event()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=STOP_GRACE_S)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            w = self._meter.read_watts()
+            if w > 0:
+                self._samples.append(w)
+            self._stop.wait(POWER_METER_SAMPLE_INTERVAL_S)
+
+    @property
+    def avg_watts(self) -> float:
+        if not self._samples:
+            return 0.0
+        return sum(self._samples) / len(self._samples)
 
 
 # CPU usage via /proc/<pid>/stat (Linux) or ps (macOS)
@@ -524,6 +621,7 @@ def execute_run(
     port: int,
     output_csv: Path,
     system_info: dict,
+    power_meter: "PowerMeter | None" = None,
 ) -> None:
     """Execute one benchmark run and append result to CSV."""
     run_id = str(uuid.uuid4())
@@ -540,23 +638,33 @@ def execute_run(
 
     binary_size_bytes = get_binary_size_bytes(config)
 
-    # Start metrics poller
+    # Start metrics poller and optional power sampler
     poller = _MetricsPoller(pid)
     poller.start()
+
+    power_sampler: _PowerSampler | None = None
+    if power_meter is not None and power_meter.enabled:
+        power_sampler = _PowerSampler(power_meter)
+        power_sampler.start()
 
     # Run wrk
     print(f"  [{language}] {label} — running wrk...", flush=True)
     wrk = run_wrk(port)
 
-    # Stop metrics poller
+    # Stop pollers
     poller.stop()
+    if power_sampler is not None:
+        power_sampler.stop()
+
     ram_peak_mb = poller.ram_peak_mb
     cpu_avg_pct = poller.cpu_avg_pct
+    avg_power_w = power_sampler.avg_watts if power_sampler is not None else 0.0
 
+    _power_str = f" power={avg_power_w:.2f}W" if avg_power_w > 0 else ""
     print(
         f"  [{language}] {label} — "
         f"rps={wrk['rps']:.0f} p50={wrk['p50_ms']:.1f}ms p99={wrk['p99_ms']:.1f}ms "
-        f"RAM={ram_peak_mb:.1f}MB CPU={cpu_avg_pct:.1f}%",
+        f"RAM={ram_peak_mb:.1f}MB CPU={cpu_avg_pct:.1f}%{_power_str}",
         flush=True,
     )
 
@@ -565,6 +673,13 @@ def execute_run(
 
     # Derived metrics
     rps_per_mb = wrk["rps"] / ram_peak_mb if ram_peak_mb > 0 else 0.0
+    wrk_dur_s = float(_WRK_DURATION.rstrip("s"))
+    n_requests = wrk["rps"] * wrk_dur_s
+    energy_per_req_mj = (
+        (avg_power_w * wrk_dur_s / n_requests) * 1000.0
+        if avg_power_w > 0 and n_requests > 0
+        else 0.0
+    )
 
     row = {
         "run_id": run_id,
@@ -582,6 +697,8 @@ def execute_run(
         "startup_s": round(startup_s, 4),
         "binary_size_bytes": binary_size_bytes,
         "rps_per_mb": round(rps_per_mb, 4),
+        "avg_power_w": round(avg_power_w, 3),
+        "energy_per_req_mj": round(energy_per_req_mj, 4),
         **system_info,
         "timestamp_utc": timestamp_utc,
     }
@@ -650,19 +767,31 @@ def run_all(args: argparse.Namespace) -> None:
     total = len(plan)
     print(f"[info] Planned {total} runs ({args.warmup} warmup + {args.runs} measured per language × {len(languages)} languages)", flush=True)
 
-    for i, (lang, run_number, is_warmup) in enumerate(plan, 1):
-        print(f"\n[{i}/{total}] {lang} run_number={run_number} warmup={is_warmup}", flush=True)
-        execute_run(
-            language=lang,
-            config=configs[lang],
-            run_number=run_number,
-            is_warmup=is_warmup,
-            port=args.port,
-            output_csv=output_csv,
-            system_info=system_info,
-        )
-        # Thermal cooldown between runs (RF4)
-        thermal_cooldown(baseline_temp)
+    # Instantiate power meter if port is specified
+    power_meter: PowerMeter | None = None
+    if args.power_meter_port:
+        power_meter = PowerMeter(args.power_meter_port, args.power_meter_baud)
+        if not power_meter.enabled:
+            power_meter = None
+
+    try:
+        for i, (lang, run_number, is_warmup) in enumerate(plan, 1):
+            print(f"\n[{i}/{total}] {lang} run_number={run_number} warmup={is_warmup}", flush=True)
+            execute_run(
+                language=lang,
+                config=configs[lang],
+                run_number=run_number,
+                is_warmup=is_warmup,
+                port=args.port,
+                output_csv=output_csv,
+                system_info=system_info,
+                power_meter=power_meter,
+            )
+            # Thermal cooldown between runs (RF4)
+            thermal_cooldown(baseline_temp)
+    finally:
+        if power_meter is not None:
+            power_meter.close()
 
     print(f"\n[done] Results written to {output_csv}", flush=True)
 
@@ -685,6 +814,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--languages",
                         default=",".join(ALL_LANGUAGES),
                         help=f"Comma-separated languages to run (default: {','.join(ALL_LANGUAGES)})")
+    parser.add_argument("--power-meter-port", default="",
+                        help="Serial port for USB power meter (e.g. /dev/ttyUSB0). "
+                             "Disabled if not set. Requires: pip install pyserial")
+    parser.add_argument("--power-meter-baud", type=int, default=POWER_METER_BAUD_DEFAULT,
+                        help=f"Baud rate for power meter serial port (default: {POWER_METER_BAUD_DEFAULT})")
     return parser.parse_args()
 
 

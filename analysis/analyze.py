@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""
+analyze.py — Statistical analysis for the 2026-lang-self-hosted-pi study.
+
+Answers RQ1–RQ4 by running descriptive stats, normality tests,
+Kruskal-Wallis + Dunn post-hoc, Cohen's d effect sizes, and
+Spearman correlation on the benchmark CSV produced by benchmark.py.
+
+Usage:
+    python3 analysis/analyze.py
+    python3 analysis/analyze.py --csv data/benchmarks.csv --output-dir analysis/plots
+
+Output:
+    Console: all statistical tables
+    Files in --output-dir:
+        descriptive_stats.csv
+        normality_tests.csv
+        kruskal_wallis.csv
+        dunn_<metric>.csv        (one per metric, if scikit-posthocs is installed)
+        cohens_d_<metric>.csv   (one per metric)
+        spearman_rps_energy.csv
+        scatter_rps_vs_ram.png
+        bar_rps.png
+        bar_ram_peak_mb.png
+        bar_startup_s.png
+        bar_rps_per_mb.png
+        bar_p99_ms.png
+        bar_energy_per_req_mj.png  (only if power data present)
+
+Dependencies:
+    pip install pandas scipy matplotlib scikit-posthocs
+    scikit-posthocs is optional; Dunn post-hoc is skipped if missing.
+"""
+
+import argparse
+import sys
+from itertools import combinations
+from pathlib import Path
+
+import matplotlib
+matplotlib.use("Agg")  # non-interactive backend — safe on Pi and headless machines
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy import stats
+
+try:
+    import scikit_posthocs as sp
+    _HAS_POSTHOCS = True
+except ImportError:
+    _HAS_POSTHOCS = False
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+LANGUAGES = ["go", "rust", "python", "nodejs", "dotnet"]
+
+LANGUAGE_COLORS = {
+    "go":     "#00ADD8",
+    "rust":   "#CE422B",
+    "python": "#3572A5",
+    "nodejs": "#339933",
+    "dotnet": "#512BD4",
+}
+
+# Metrics to analyse and their human-readable labels
+METRICS: dict[str, str] = {
+    "rps":               "Requests/sec (RPS)",
+    "ram_peak_mb":       "Peak RAM (MB)",
+    "startup_s":         "Startup time (s)",
+    "rps_per_mb":        "RPS per MB RAM",
+    "p50_ms":            "Latency p50 (ms)",
+    "p99_ms":            "Latency p99 (ms)",
+    "energy_per_req_mj": "Energy per request (mJ)",
+}
+
+# ---------------------------------------------------------------------------
+# Data loading
+# ---------------------------------------------------------------------------
+
+def load_data(csv_path: Path) -> pd.DataFrame:
+    df = pd.read_csv(csv_path)
+    # Normalise is_warmup: accept both bool and string representations
+    df["is_warmup"] = df["is_warmup"].astype(str).str.lower()
+    df = df[df["is_warmup"] == "false"].copy()
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Descriptive statistics
+# ---------------------------------------------------------------------------
+
+def descriptive_stats(df: pd.DataFrame) -> pd.DataFrame:
+    records = []
+    for lang in LANGUAGES:
+        sub = df[df["language"] == lang]
+        if sub.empty:
+            continue
+        for col, label in METRICS.items():
+            if col not in sub.columns:
+                continue
+            series = sub[col].dropna()
+            if series.empty:
+                continue
+            records.append({
+                "language": lang,
+                "metric":   col,
+                "n":        len(series),
+                "mean":     round(series.mean(), 4),
+                "sd":       round(series.std(ddof=1), 4),
+                "median":   round(series.median(), 4),
+                "iqr":      round(series.quantile(0.75) - series.quantile(0.25), 4),
+                "min":      round(series.min(), 4),
+                "max":      round(series.max(), 4),
+            })
+    return pd.DataFrame(records)
+
+
+# ---------------------------------------------------------------------------
+# Normality — Shapiro-Wilk
+# ---------------------------------------------------------------------------
+
+def normality_tests(df: pd.DataFrame) -> pd.DataFrame:
+    """Shapiro-Wilk per metric per language. N=30 is sufficient for this test."""
+    records = []
+    for lang in LANGUAGES:
+        sub = df[df["language"] == lang]
+        if sub.empty:
+            continue
+        for col in METRICS:
+            if col not in sub.columns:
+                continue
+            series = sub[col].dropna()
+            if len(series) < 3:
+                continue
+            stat, p = stats.shapiro(series)
+            records.append({
+                "language":  lang,
+                "metric":    col,
+                "shapiro_w": round(float(stat), 4),
+                "p_value":   round(float(p), 4),
+                "normal":    p > 0.05,
+            })
+    return pd.DataFrame(records)
+
+
+# ---------------------------------------------------------------------------
+# Kruskal-Wallis (non-parametric omnibus test)
+# ---------------------------------------------------------------------------
+
+def kruskal_wallis_tests(df: pd.DataFrame) -> pd.DataFrame:
+    records = []
+    for col in METRICS:
+        if col not in df.columns:
+            continue
+        groups = [
+            df[df["language"] == lang][col].dropna().values
+            for lang in LANGUAGES
+        ]
+        groups = [g for g in groups if len(g) > 0]
+        if len(groups) < 2:
+            continue
+        h, p = stats.kruskal(*groups)
+        records.append({
+            "metric":      col,
+            "H":           round(float(h), 4),
+            "p_value":     round(float(p), 6),
+            "significant": p < 0.05,
+        })
+    return pd.DataFrame(records)
+
+
+# ---------------------------------------------------------------------------
+# Dunn post-hoc (Bonferroni corrected) — requires scikit-posthocs
+# ---------------------------------------------------------------------------
+
+def dunn_tests(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    if not _HAS_POSTHOCS:
+        return {}
+    results: dict[str, pd.DataFrame] = {}
+    for col in METRICS:
+        if col not in df.columns:
+            continue
+        sub = df[["language", col]].dropna()
+        if sub["language"].nunique() < 2:
+            continue
+        try:
+            result = sp.posthoc_dunn(
+                sub, val_col=col, group_col="language", p_adjust="bonferroni"
+            )
+            results[col] = result
+        except Exception:
+            pass
+    return results
+
+
+# ---------------------------------------------------------------------------
+# Cohen's d (pairwise effect size)
+# ---------------------------------------------------------------------------
+
+def _cohens_d(a: np.ndarray, b: np.ndarray) -> float:
+    n1, n2 = len(a), len(b)
+    if n1 < 2 or n2 < 2:
+        return float("nan")
+    s_pooled = np.sqrt(
+        ((n1 - 1) * float(np.std(a, ddof=1)) ** 2 + (n2 - 1) * float(np.std(b, ddof=1)) ** 2)
+        / (n1 + n2 - 2)
+    )
+    if s_pooled == 0:
+        return 0.0
+    return abs(float(np.mean(a)) - float(np.mean(b))) / s_pooled
+
+
+def pairwise_cohens_d(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    results: dict[str, pd.DataFrame] = {}
+    for col in METRICS:
+        if col not in df.columns:
+            continue
+        records = []
+        for lang_a, lang_b in combinations(LANGUAGES, 2):
+            a = df[df["language"] == lang_a][col].dropna().values
+            b = df[df["language"] == lang_b][col].dropna().values
+            if len(a) == 0 or len(b) == 0:
+                continue
+            d = _cohens_d(a, b)
+            records.append({
+                "lang_a":    lang_a,
+                "lang_b":    lang_b,
+                "cohens_d":  round(d, 4),
+                "magnitude": _effect_magnitude(d),
+            })
+        if records:
+            results[col] = pd.DataFrame(records)
+    return results
+
+
+def _effect_magnitude(d: float) -> str:
+    if np.isnan(d):
+        return "n/a"
+    d = abs(d)
+    if d < 0.2:
+        return "negligible"
+    if d < 0.5:
+        return "small"
+    if d < 0.8:
+        return "medium"
+    return "large"
+
+
+# ---------------------------------------------------------------------------
+# Spearman correlation: RPS vs energy per request (RQ4)
+# ---------------------------------------------------------------------------
+
+def spearman_correlation(df: pd.DataFrame) -> pd.DataFrame:
+    if "energy_per_req_mj" not in df.columns:
+        return pd.DataFrame()
+    # Only include rows where energy was actually measured
+    sub = df[df["energy_per_req_mj"] > 0]
+    if sub.empty:
+        return pd.DataFrame()
+    records = []
+    for lang in LANGUAGES:
+        lang_sub = sub[sub["language"] == lang][["rps", "energy_per_req_mj"]].dropna()
+        if len(lang_sub) < 3:
+            continue
+        r, p = stats.spearmanr(lang_sub["rps"], lang_sub["energy_per_req_mj"])
+        records.append({
+            "language":   lang,
+            "spearman_r": round(float(r), 4),
+            "p_value":    round(float(p), 4),
+            "significant": p < 0.05,
+        })
+    return pd.DataFrame(records)
+
+
+# ---------------------------------------------------------------------------
+# Plots
+# ---------------------------------------------------------------------------
+
+def _present_languages(df: pd.DataFrame) -> list[str]:
+    """Languages present in the data, preserving canonical order."""
+    present = set(df["language"].unique())
+    return [lang for lang in LANGUAGES if lang in present]
+
+
+def plot_scatter_rps_vs_ram(df: pd.DataFrame, output_dir: Path) -> None:
+    fig, ax = plt.subplots(figsize=(8, 6))
+    langs = _present_languages(df)
+    for lang in langs:
+        sub = df[df["language"] == lang]
+        ax.scatter(
+            sub["ram_peak_mb"], sub["rps"],
+            label=lang,
+            color=LANGUAGE_COLORS.get(lang, "#888"),
+            alpha=0.7,
+            s=40,
+        )
+    ax.set_xlabel("Peak RAM (MB)")
+    ax.set_ylabel("Requests/sec")
+    ax.set_title("Throughput vs Peak RAM — efficiency frontier (RQ1 + RQ2)")
+    ax.legend()
+    fig.tight_layout()
+    path = output_dir / "scatter_rps_vs_ram.png"
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"  saved {path.name}")
+
+
+def plot_bar(df: pd.DataFrame, metric: str, output_dir: Path) -> None:
+    langs = _present_languages(df)
+    means = [df[df["language"] == lang][metric].mean() for lang in langs]
+    sds   = [df[df["language"] == lang][metric].std(ddof=1) for lang in langs]
+    colors = [LANGUAGE_COLORS.get(lang, "#888") for lang in langs]
+
+    fig, ax = plt.subplots(figsize=(7, 5))
+    ax.bar(langs, means, yerr=sds, capsize=5, color=colors, alpha=0.85)
+    ax.set_ylabel(METRICS.get(metric, metric))
+    ax.set_title(f"{METRICS.get(metric, metric)} by language (mean \u00b1 SD)")
+    fig.tight_layout()
+    path = output_dir / f"bar_{metric}.png"
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+    print(f"  saved {path.name}")
+
+
+# ---------------------------------------------------------------------------
+# Console output helpers
+# ---------------------------------------------------------------------------
+
+def _separator(title: str) -> None:
+    bar = "=" * 64
+    print(f"\n{bar}")
+    print(f"  {title}")
+    print(bar)
+
+
+def _print_df(df: pd.DataFrame) -> None:
+    if df.empty:
+        print("  (no data)")
+    else:
+        print(df.to_string(index=False))
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Statistical analysis for 2026-lang-self-hosted-pi",
+    )
+    parser.add_argument(
+        "--csv",
+        default=str(Path(__file__).parent.parent / "data" / "benchmarks.csv"),
+        help="Path to benchmarks CSV (default: data/benchmarks.csv)",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=str(Path(__file__).parent / "plots"),
+        help="Directory for output files (default: analysis/plots/)",
+    )
+    args = parser.parse_args()
+
+    csv_path   = Path(args.csv)
+    output_dir = Path(args.output_dir)
+
+    if not csv_path.exists():
+        print(f"[ERROR] CSV not found: {csv_path}", file=sys.stderr)
+        print("        Run benchmark.py first to collect data.", file=sys.stderr)
+        sys.exit(1)
+
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    print(f"Loading data from {csv_path} ...")
+    df = load_data(csv_path)
+
+    if df.empty:
+        print("[ERROR] No measured rows found. Are all rows warmup?", file=sys.stderr)
+        sys.exit(1)
+
+    n_langs = df["language"].nunique()
+    langs_found = sorted(df["language"].unique())
+    print(f"  {len(df)} measured rows | {n_langs} languages: {langs_found}")
+
+    # ------------------------------------------------------------------
+    # Descriptive statistics
+    # ------------------------------------------------------------------
+    _separator("Descriptive Statistics (mean, SD, median, IQR)")
+    desc = descriptive_stats(df)
+    _print_df(desc)
+    desc.to_csv(output_dir / "descriptive_stats.csv", index=False)
+
+    # RPS/MB summary table (RQ2)
+    _separator("RPS per MB RAM — throughput/RAM ratio (RQ2)")
+    rps_per_mb = (
+        df.groupby("language")["rps_per_mb"]
+        .agg(n="count", mean="mean", sd="std", median="median")
+        .round(4)
+        .reindex([l for l in LANGUAGES if l in df["language"].unique()])
+    )
+    _print_df(rps_per_mb.reset_index())
+
+    # ------------------------------------------------------------------
+    # Normality
+    # ------------------------------------------------------------------
+    _separator("Shapiro-Wilk Normality Tests (p > 0.05 → normal)")
+    norm = normality_tests(df)
+    _print_df(norm)
+    norm.to_csv(output_dir / "normality_tests.csv", index=False)
+
+    # ------------------------------------------------------------------
+    # Kruskal-Wallis
+    # ------------------------------------------------------------------
+    _separator("Kruskal-Wallis H Test (omnibus, across all languages)")
+    kw = kruskal_wallis_tests(df)
+    _print_df(kw)
+    kw.to_csv(output_dir / "kruskal_wallis.csv", index=False)
+
+    # ------------------------------------------------------------------
+    # Dunn post-hoc
+    # ------------------------------------------------------------------
+    if _HAS_POSTHOCS:
+        dunn = dunn_tests(df)
+        if dunn:
+            _separator("Dunn Post-hoc Tests (Bonferroni corrected p-values)")
+            for metric, result_df in dunn.items():
+                print(f"\n  Metric: {metric}")
+                print(result_df.to_string())
+                result_df.to_csv(output_dir / f"dunn_{metric}.csv")
+    else:
+        print(
+            "\n[NOTE] Dunn post-hoc skipped — scikit-posthocs not installed.\n"
+            "       Install with: pip install scikit-posthocs"
+        )
+
+    # ------------------------------------------------------------------
+    # Cohen's d
+    # ------------------------------------------------------------------
+    _separator("Cohen's d — Pairwise Effect Sizes")
+    cd = pairwise_cohens_d(df)
+    for metric, result_df in cd.items():
+        print(f"\n  Metric: {metric}")
+        _print_df(result_df)
+        result_df.to_csv(output_dir / f"cohens_d_{metric}.csv", index=False)
+
+    # ------------------------------------------------------------------
+    # Spearman correlation RPS vs energy (RQ4)
+    # ------------------------------------------------------------------
+    spearman = spearman_correlation(df)
+    if not spearman.empty:
+        _separator("Spearman Correlation: RPS vs Energy per Request (RQ4)")
+        _print_df(spearman)
+        spearman.to_csv(output_dir / "spearman_rps_energy.csv", index=False)
+    else:
+        print(
+            "\n[NOTE] Spearman correlation skipped — no energy data present.\n"
+            "       Connect a USB power meter and use --power-meter-port to collect RQ4 data."
+        )
+
+    # ------------------------------------------------------------------
+    # Plots
+    # ------------------------------------------------------------------
+    _separator("Generating plots")
+    plot_scatter_rps_vs_ram(df, output_dir)
+
+    for metric in ["rps", "ram_peak_mb", "startup_s", "rps_per_mb", "p99_ms"]:
+        if metric in df.columns:
+            plot_bar(df, metric, output_dir)
+
+    if "energy_per_req_mj" in df.columns and (df["energy_per_req_mj"] > 0).any():
+        plot_bar(df, "energy_per_req_mj", output_dir)
+
+    print(f"\nAll outputs written to {output_dir}/")
+
+
+if __name__ == "__main__":
+    main()
