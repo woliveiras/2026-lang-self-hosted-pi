@@ -11,6 +11,16 @@ pub async fn create_pool() -> SqlitePool {
         .await
         .unwrap_or_else(|e| panic!("Failed to open database {}: {}", url, e));
 
+    // WAL mode + busy_timeout: reduces SQLITE_BUSY errors under concurrent load.
+    sqlx::query("PRAGMA journal_mode=WAL")
+        .execute(&pool)
+        .await
+        .expect("Failed to set WAL mode");
+    sqlx::query("PRAGMA busy_timeout=5000")
+        .execute(&pool)
+        .await
+        .expect("Failed to set busy_timeout");
+
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS items (
             id         INTEGER PRIMARY KEY AUTOINCREMENT,

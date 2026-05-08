@@ -10,6 +10,10 @@ const DB_PATH = process.env.DB_PATH ?? path.join(__dirname, '../../data/benchmar
 
 const db = new DatabaseSync(DB_PATH)
 
+// WAL mode + busy_timeout: reduces SQLITE_BUSY errors under concurrent load.
+db.exec('PRAGMA journal_mode=WAL')
+db.exec('PRAGMA busy_timeout=5000')
+
 db.exec(`
   CREATE TABLE IF NOT EXISTS items (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,

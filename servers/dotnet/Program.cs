@@ -10,6 +10,7 @@ var dbPath = Environment.GetEnvironmentVariable("DB_PATH") ?? "../../data/benchm
 // ── Database setup ─────────────────────────────────────────────────────────
 
 var db = OpenDb(dbPath);
+SetupPragmas(db);
 
 // ── App setup ──────────────────────────────────────────────────────────────
 
@@ -103,6 +104,17 @@ static SqliteConnection OpenDb(string path)
         """;
     cmd.ExecuteNonQuery();
     return conn;
+}
+
+static void SetupPragmas(SqliteConnection conn)
+{
+    // WAL mode + busy_timeout: reduces SQLITE_BUSY errors under concurrent load.
+    using var wal = conn.CreateCommand();
+    wal.CommandText = "PRAGMA journal_mode=WAL";
+    wal.ExecuteNonQuery();
+    using var bt = conn.CreateCommand();
+    bt.CommandText = "PRAGMA busy_timeout=5000";
+    bt.ExecuteNonQuery();
 }
 
 // ── Models ─────────────────────────────────────────────────────────────────
