@@ -76,7 +76,19 @@ values will differ from Pi results — that is expected.
 
 ### Hardware setup
 
-1. Flash Raspberry Pi OS Lite 64-bit (headless) to a microSD or USB SSD.
+| Component | Specification |
+|---|---|
+| Board | Raspberry Pi 5 (16 GB) |
+| SoC | BCM2712 (4× Cortex-A76 @ 2.4 GHz) |
+| RAM | 16 GB LPDDR4X-4267 (~34 GB/s bandwidth) |
+| Storage | Fanxiang S500 Pro 256 GB NVMe M.2 PCIe Gen3×4 (up to 3,000 MB/s) |
+| NVMe adapter | Geekworm X1001 PCIe-to-M.2 NVMe SSD Shield |
+| Case | Geekworm P579-H500 with active cooler |
+| PSU | Official Raspberry Pi 5 USB-C 27 W |
+| Power meter | UM25C USB-C Bluetooth power meter |
+| OS | Raspberry Pi OS Lite 64-bit (Debian-based, headless) |
+
+1. Flash Raspberry Pi OS Lite 64-bit (headless) to the NVMe SSD.
 2. Boot, enable SSH, connect to local network.
 3. Clone this repository on the Pi:
    ```bash
