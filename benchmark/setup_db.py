@@ -3,24 +3,27 @@
 setup_db.py — Create and seed the benchmark SQLite database.
 
 Usage:
-    python3 benchmark/setup_db.py [--db-path PATH]
+    python3 benchmark/setup_db.py [--db-path PATH] [--max-retries N]
 
 Creates the `items` table and inserts exactly 1000 rows with sequential names
 (item-001 … item-1000). Idempotent: drops and recreates the table on each run.
+
+Retries on `database is locked` errors (with backoff) because the previous
+server process may still be releasing file locks at the moment of reseed.
 """
 
 import argparse
 import sqlite3
+import sys
+import time
 from pathlib import Path
 
 
-def setup(db_path: Path) -> None:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    con = sqlite3.connect(db_path)
+def _seed_once(db_path: Path) -> None:
+    con = sqlite3.connect(db_path, timeout=10.0)
     try:
         cur = con.cursor()
-
+        cur.execute("PRAGMA busy_timeout = 10000")  # 10s, in addition to connect timeout
         cur.executescript("""
             DROP TABLE IF EXISTS items;
             CREATE TABLE items (
@@ -41,7 +44,31 @@ def setup(db_path: Path) -> None:
     finally:
         con.close()
 
-    print(f"Seeded 1000 rows into {db_path}")
+
+def setup(db_path: Path, max_retries: int = 5) -> None:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    last_exc: Exception | None = None
+    for attempt in range(1, max_retries + 1):
+        try:
+            _seed_once(db_path)
+            print(f"Seeded 1000 rows into {db_path}")
+            return
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if "locked" not in msg and "busy" not in msg:
+                raise
+            last_exc = exc
+            backoff_s = 0.5 * (2 ** (attempt - 1))  # 0.5, 1, 2, 4, 8
+            print(
+                f"[setup_db] attempt {attempt}/{max_retries} failed "
+                f"({exc}); retrying in {backoff_s:.1f}s",
+                file=sys.stderr, flush=True,
+            )
+            time.sleep(backoff_s)
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def main() -> None:
@@ -51,8 +78,14 @@ def main() -> None:
         default="data/benchmark.db",
         help="Path to the SQLite database file (default: data/benchmark.db)",
     )
+    parser.add_argument(
+        "--max-retries",
+        type=int,
+        default=5,
+        help="Maximum retries on 'database is locked' (default: 5)",
+    )
     args = parser.parse_args()
-    setup(Path(args.db_path))
+    setup(Path(args.db_path), max_retries=args.max_retries)
 
 
 if __name__ == "__main__":
