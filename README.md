@@ -88,6 +88,7 @@ values will differ from Pi results — that is expected.
 | USB-C cable | UGREEN UNO PD100W (20V/5A, 5A e-marked, USB 2.0 data, 0.5m) |
 | Power measurement | Onboard PMIC (DA9091) via `vcgencmd pmic_read_adc` |
 | OS | Raspberry Pi OS Lite 64-bit (Debian-based, headless) |
+| Load generator | `wrk` runs co-located on the Pi (same host as the server under test). This is a deliberate trade-off: it removes network jitter and cross-machine clock skew, but introduces CPU contention. The bias affects all five runtimes uniformly, so relative comparisons (the focus of this study) are preserved. Documented as a threat to validity in the paper. |
 
 1. Flash Raspberry Pi OS Lite 64-bit (headless) to the NVMe SSD.
 2. Boot, enable SSH, connect to local network.
@@ -196,6 +197,16 @@ cat data/benchmarks.csv
 Power consumption is measured natively via the Pi 5's onboard PMIC (DA9091)
 using `vcgencmd pmic_read_adc`, the official Raspberry Pi diagnostic interface.
 No external instrument is required.
+
+> **Pre-flight:** delete any pre-existing `data/benchmarks.csv` from a previous
+> session before a fresh collection. The harness writes the header only when
+> the file does not exist, so an old file with a different schema would silently
+> drop columns (`extrasaction="ignore"`).
+>
+> ```bash
+> rm -f data/benchmarks.csv
+> rm -rf /tmp/bench-server-logs   # clear stale server stderr logs
+> ```
 
 ```bash
 python3 benchmark/benchmark.py --runs 30 --warmup 3
