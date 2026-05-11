@@ -1,0 +1,8 @@
+metric,H,p_value,significant
+rps,106.0423,0.0,True
+ram_peak_mb,143.3083,0.0,True
+startup_s,138.936,0.0,True
+rps_per_mb,143.0464,0.0,True
+p50_ms,80.993,0.0,True
+p99_ms,142.3353,0.0,True
+energy_per_req_mj,102.6885,0.0,True
