@@ -105,10 +105,14 @@ sudo apt install linux-cpupower
 sudo cpupower frequency-set -g performance
 
 # Disable swap
-sudo swapoff -a
+# Pi OS Bookworm uses zram — swapoff -a is not enough; mask the unit permanently
+sudo swapoff /dev/zram0 2>/dev/null || true
+sudo systemctl mask zramswap
+sudo systemctl mask dphys-swapfile
 
-# Stop non-essential services
+# Stop non-essential services and mask them to prevent re-activation
 sudo systemctl stop bluetooth avahi-daemon.socket avahi-daemon
+sudo systemctl mask bluetooth
 ```
 
 ### Verify power stability
@@ -152,8 +156,8 @@ profile required by the Pi 5.
 ### Install tools on the Pi
 
 ```bash
-# wrk (not managed by mise)
-sudo apt update && sudo apt install -y wrk curl
+# wrk and tmux (not managed by mise)
+sudo apt update && sudo apt install -y wrk curl tmux
 
 # mise — manages Go, Rust, Python, Node.js, and .NET versions from mise.toml
 curl https://mise.run | sh
@@ -167,7 +171,11 @@ mise install
 ### Build all servers
 
 ```bash
-make build-all
+# On the Raspberry Pi (native arm64): use build-local
+# build-all cross-compiles Rust to aarch64-unknown-linux-gnu, placing the binary
+# in target/aarch64-unknown-linux-gnu/release/ instead of target/release/,
+# which the benchmark harness does not find.
+make build-local
 ```
 
 ### Seed the database
@@ -192,6 +200,13 @@ No external instrument is required.
 ```bash
 python3 benchmark/benchmark.py --runs 30 --warmup 3
 ```
+
+> **Recommended:** run inside a `tmux` session so the benchmark survives SSH disconnections.
+> ```bash
+> tmux new -s benchmark
+> python3 benchmark/benchmark.py --runs 30 --warmup 3
+> # Ctrl+B, D to detach; tmux attach -t benchmark to resume
+> ```
 
 The harness samples the PMIC at 1 Hz during each `wrk` window and computes
 total SoC power as the sum of per-rail current × voltage products. Energy per

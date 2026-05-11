@@ -469,6 +469,7 @@ def start_server(
             cwd=cwd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,  # puts server + children in own process group
         )
     except OSError as exc:
         print(
@@ -509,14 +510,27 @@ def start_server(
 
 
 def stop_server(proc: "subprocess.Popen[bytes]") -> None:
-    """Send SIGTERM, wait, then SIGKILL if needed. (RF12 / AC10)"""
+    """Send SIGTERM to the entire process group, then SIGKILL if needed. (RF12 / AC10)
+
+    Servers like granian spawn child worker processes. Killing only the parent
+    leaves children alive holding the SQLite lock, causing 'database is locked'
+    on the next seeding step. Sending signals to the process group ensures all
+    children are terminated before setup_db runs.
+    """
     if proc.poll() is not None:
         return
     try:
-        proc.send_signal(signal.SIGTERM)
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
         proc.wait(timeout=STOP_GRACE_S)
+    except (ProcessLookupError, PermissionError):
+        pass
     except subprocess.TimeoutExpired:
-        proc.kill()
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
         proc.wait()
 
 # ---------------------------------------------------------------------------
