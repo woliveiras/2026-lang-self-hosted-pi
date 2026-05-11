@@ -61,6 +61,7 @@ READINESS_POLL_S = 0.01        # 10 ms — fast cold-start measurement
 STOP_GRACE_S = 5               # SIGTERM grace period before SIGKILL
 RAM_POLL_INTERVAL_S = 0.1      # RF6: poll every 100 ms
 CPU_POLL_INTERVAL_S = 0.1      # RF7
+IDLE_SETTLE_S = 2.0            # Wait after readiness before sampling idle RSS (RQ1: ram_idle_mb)
 THERMAL_ZONE = Path("/sys/class/thermal/thermal_zone0/temp")
 THERMAL_DELTA_C = 5.0
 COOLDOWN_POLL_S = 5.0
@@ -76,11 +77,11 @@ PMIC_SAMPLE_INTERVAL_S = 1.0   # sample every 1s during wrk window
 # Rails that represent input/monitoring (not consumption); excluded from sum.
 PMIC_EXCLUDED_RAIL_PREFIXES = ("EXT5V", "BATT")
 
-# CSV column order (22 columns) — 20 spec columns + avg_power_w + energy_per_req_mj
+# CSV column order (23 columns) — 20 spec columns + ram_idle_mb + avg_power_w + energy_per_req_mj
 CSV_FIELDNAMES = [
     "run_id", "language", "run_number", "is_warmup",
     "rps", "p50_ms", "p75_ms", "p90_ms", "p99_ms", "errors",
-    "ram_peak_mb", "cpu_avg_pct",
+    "ram_idle_mb", "ram_peak_mb", "cpu_avg_pct",
     "startup_s", "binary_size_bytes",
     "rps_per_mb",
     "avg_power_w", "energy_per_req_mj",
@@ -786,6 +787,12 @@ def execute_run(
 
     binary_size_bytes = get_binary_size_bytes(config)
 
+    # RAM idle: RSS after server is ready but before any benchmark traffic (RQ1).
+    # IDLE_SETTLE_S allows the runtime to finish lazy initialization (GC, JIT, etc.).
+    time.sleep(IDLE_SETTLE_S)
+    ram_idle_mb = read_rss_kb(pid) / 1024.0
+    print(f"  [{language}] {label} - idle RAM={ram_idle_mb:.1f}MB", flush=True)
+
     # Start metrics poller and optional power sampler
     poller = _MetricsPoller(pid)
     poller.start()
@@ -852,6 +859,7 @@ def execute_run(
         "p90_ms": round(wrk["p90_ms"], 3),
         "p99_ms": round(wrk["p99_ms"], 3),
         "errors": wrk["errors"],
+        "ram_idle_mb": round(ram_idle_mb, 2),
         "ram_peak_mb": round(ram_peak_mb, 2),
         "cpu_avg_pct": round(cpu_avg_pct, 2),
         "startup_s": round(startup_s, 4),
