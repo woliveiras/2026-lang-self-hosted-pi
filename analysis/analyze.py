@@ -455,7 +455,8 @@ def main() -> None:
     else:
         print(
             "\n[NOTE] Spearman correlation skipped — no energy data present.\n"
-            "       Connect a USB power meter and use --power-meter-port to collect RQ4 data."
+            "       Run the benchmark on a Pi 5 (with vcgencmd available) to collect\n"
+            "       PMIC-based RQ4 data, or remove --no-power if it was set."
         )
 
     # ------------------------------------------------------------------

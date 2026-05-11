@@ -84,8 +84,9 @@ values will differ from Pi results — that is expected.
 | Storage | Fanxiang S500 Pro 256 GB NVMe M.2 PCIe Gen3×4 (up to 3,000 MB/s) |
 | NVMe adapter | Geekworm X1001 PCIe-to-M.2 NVMe SSD Shield |
 | Case | Geekworm P579-H500 with active cooler |
-| PSU | Official Raspberry Pi 5 USB-C 27 W |
-| Power meter | UM25C USB-C Bluetooth power meter |
+| PSU | Official Raspberry Pi 5 USB-C 27 W (5.1V/5A PD profile) |
+| USB-C cable | UGREEN UNO PD100W (20V/5A, 5A e-marked, USB 2.0 data, 0.5m) |
+| Power measurement | Onboard PMIC (DA9091) via `vcgencmd pmic_read_adc` |
 | OS | Raspberry Pi OS Lite 64-bit (Debian-based, headless) |
 
 1. Flash Raspberry Pi OS Lite 64-bit (headless) to the NVMe SSD.
@@ -100,15 +101,53 @@ values will differ from Pi results — that is expected.
 
 ```bash
 # CPU governor: performance
-sudo apt install cpufrequtils
-sudo cpufreq-set -g performance
+sudo apt install linux-cpupower
+sudo cpupower frequency-set -g performance
 
 # Disable swap
 sudo swapoff -a
 
 # Stop non-essential services
-sudo systemctl stop bluetooth avahi-daemon triggerhappy
+sudo systemctl stop bluetooth avahi-daemon.socket avahi-daemon
 ```
+
+### Verify power stability
+
+The Pi 5 requires a stable 5V/5A supply. Undervoltage during a run invalidates
+the data for that session.
+
+```bash
+# Clear historical throttle flags
+sudo reboot
+
+# After reboot, before any benchmark run:
+vcgencmd get_throttled
+# Expected: throttled=0x0
+
+# Stress test under sustained load (in another terminal):
+sudo apt install -y stress-ng
+stress-ng --cpu 4 --timeout 60s
+
+# While stress-ng runs, in a second terminal:
+watch -n 1 vcgencmd get_throttled
+```
+
+Bit reference for `vcgencmd get_throttled`:
+
+| Bit | Hex | Meaning |
+|---|---|---|
+| 0 | `0x1` | Undervoltage detected (now) |
+| 1 | `0x2` | ARM frequency capped (now) |
+| 2 | `0x4` | Currently throttled |
+| 3 | `0x8` | Soft temperature limit active |
+| 16 | `0x10000` | Undervoltage has occurred since boot |
+| 17 | `0x20000` | ARM frequency capping has occurred since boot |
+| 18 | `0x40000` | Throttling has occurred since boot |
+| 19 | `0x80000` | Soft temperature limit has occurred since boot |
+
+If any of bits 0–3 appears during the stress test, the run is invalid. Try a
+shorter cable, replace the PSU, or verify the PSU advertises the 5.1V/5A PD
+profile required by the Pi 5.
 
 ### Install tools on the Pi
 
@@ -152,23 +191,27 @@ python3 benchmark/benchmark.py --runs 5 --warmup 1 --languages go
 cat data/benchmarks.csv
 ```
 
-### Full collection — RQ1–RQ3 (no power meter)
+### Full collection — RQ1–RQ4 (with PMIC power sampling)
+
+Power consumption is measured natively via the Pi 5's onboard PMIC (DA9091)
+using `vcgencmd pmic_read_adc`, the official Raspberry Pi diagnostic interface.
+No external instrument is required.
 
 ```bash
 python3 benchmark/benchmark.py --runs 30 --warmup 3
 ```
 
-### Full collection — RQ4 (with UM25C power meter via Bluetooth)
+The harness samples the PMIC at 1 Hz during each `wrk` window and computes
+total SoC power as the sum of per-rail current × voltage products. Energy per
+request is derived as $(\bar{P} \times t) / N$ where $\bar{P}$ is the average
+power over the load window, $t$ is the wrk duration, and $N$ is the total
+request count.
+
+**Disable power sampling** (if `vcgencmd` is unavailable, e.g. macOS local
+validation):
 
 ```bash
-# Pair the UM25C
-bluetoothctl
-# Inside bluetoothctl: scan on → pair <MAC> → trust <MAC> → connect <MAC> → exit
-
-sudo rfcomm bind 0 <MAC_ADDRESS_OF_UM25C>
-
-python3 benchmark/benchmark.py --runs 30 --warmup 3 \
-    --power-meter-port /dev/rfcomm0
+python3 benchmark/benchmark.py --runs 30 --warmup 3 --no-power
 ```
 
 ---

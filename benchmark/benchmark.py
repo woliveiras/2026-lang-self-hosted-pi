@@ -65,9 +65,11 @@ CPU_GOVERNOR_PATH = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
 PI_MODEL_PATH = Path("/proc/device-tree/model")
 IS_LINUX = platform.system() == "Linux"
 
-# Power meter (disabled by default; enable with --power-meter-port /dev/ttyUSB0)
-POWER_METER_BAUD_DEFAULT = 9600
-POWER_METER_SAMPLE_INTERVAL_S = 1.0   # sample every 1s during wrk window
+# Power sampling via Pi 5 onboard PMIC (vcgencmd pmic_read_adc).
+# Enabled by default on Linux; disable with --no-power for non-Pi environments.
+PMIC_SAMPLE_INTERVAL_S = 1.0   # sample every 1s during wrk window
+# Rails that represent input/monitoring (not consumption); excluded from sum.
+PMIC_EXCLUDED_RAIL_PREFIXES = ("EXT5V", "BATT")
 
 # CSV column order (22 columns) — 20 spec columns + avg_power_w + energy_per_req_mj
 CSV_FIELDNAMES = [
@@ -219,72 +221,107 @@ def read_rss_kb(pid: int) -> int:
 
 
 # ---------------------------------------------------------------------------
-# Power meter (optional, RQ4)
+# Power sampling via onboard PMIC (RQ4)
 # ---------------------------------------------------------------------------
 
-class PowerMeter:
-    """
-    Optional USB power meter interface via pyserial.
-    Tested with UM25C / UM34C (RDTech) at 9600 baud.
-    Enable by passing --power-meter-port /dev/ttyUSB0 at the CLI.
-    When disabled (default), all energy fields are 0.0.
+# Regex to parse `vcgencmd pmic_read_adc` lines such as:
+#   VDD_CORE_A current(7)=1.08946000A
+#   VDD_CORE_V volt(15)=0.89154980V
+_PMIC_LINE_RE = re.compile(
+    r"^\s*(?P<rail>[A-Z0-9_]+?)_(?P<kind>[AV])\s+"
+    r"(?:current|volt)\(\d+\)=(?P<value>-?\d+(?:\.\d+)?)[AV]\s*$"
+)
 
-    To adapt for a different meter, override read_watts() with your
-    meter's serial protocol.
+
+class PmicPowerReader:
+    """
+    Reads total SoC power from the Raspberry Pi 5 onboard PMIC (DA9091)
+    via `vcgencmd pmic_read_adc`. This is the official Raspberry Pi
+    diagnostic interface documented by the Foundation.
+
+    Total power is computed as the sum of per-rail current * voltage for
+    all consumption rails. Input/monitoring rails (EXT5V, BATT) are
+    excluded since they are not energy-consuming loads of the SoC.
+
+    Enabled by default on Linux. Disabled automatically on macOS or when
+    `vcgencmd` is unavailable.
     """
 
-    def __init__(self, port: str, baud: int = POWER_METER_BAUD_DEFAULT):
-        self._enabled = False
-        self._ser = None
-        try:
-            import serial  # pyserial
-            self._ser = serial.Serial(port, baud, timeout=1)
-            self._enabled = True
-            print(f"[info] Power meter connected at {port} ({baud} baud)", flush=True)
-        except ImportError:
+    def __init__(self, enabled: bool = True):
+        self._enabled = enabled and IS_LINUX and self._vcgencmd_available()
+        if enabled and not self._enabled:
             print(
-                "[WARNING] pyserial not installed — energy measurements disabled.\n"
-                "          Install with: pip install pyserial",
+                "[info] PMIC power sampling disabled (vcgencmd not available).",
                 flush=True,
             )
-        except Exception as exc:
-            print(f"[WARNING] Could not open power meter at {port}: {exc}", flush=True)
+        elif self._enabled:
+            print(
+                "[info] PMIC power sampling enabled (vcgencmd pmic_read_adc).",
+                flush=True,
+            )
+
+    @staticmethod
+    def _vcgencmd_available() -> bool:
+        try:
+            subprocess.run(
+                ["vcgencmd", "pmic_read_adc"],
+                capture_output=True, text=True, check=True, timeout=2,
+            )
+            return True
+        except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return False
 
     @property
     def enabled(self) -> bool:
-        return self._enabled and self._ser is not None
+        return self._enabled
 
     def read_watts(self) -> float:
-        """Return current power draw in Watts. Returns 0.0 if unavailable."""
-        if not self.enabled:
+        """Return current total SoC power in Watts. 0.0 if unavailable."""
+        if not self._enabled:
             return 0.0
         try:
-            # UM25C/UM34C protocol: send 0xF0, receive 130-byte response.
-            # Bytes 4-5 (big-endian): power in mW.
-            # Adjust parsing for your specific meter model if needed.
-            self._ser.write(b"\xf0")
-            time.sleep(0.05)
-            data = self._ser.read(130)
-            if len(data) >= 6:
-                mw = int.from_bytes(data[4:6], "big")
-                return mw / 1000.0
-        except Exception:
-            pass
-        return 0.0
+            out = subprocess.run(
+                ["vcgencmd", "pmic_read_adc"],
+                capture_output=True, text=True, check=True, timeout=2,
+            ).stdout
+        except (FileNotFoundError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            return 0.0
+        return self._compute_watts(out)
 
-    def close(self) -> None:
-        if self._ser is not None:
-            try:
-                self._ser.close()
-            except Exception:
-                pass
+    @staticmethod
+    def _compute_watts(output: str) -> float:
+        currents: dict[str, float] = {}
+        voltages: dict[str, float] = {}
+        for line in output.splitlines():
+            m = _PMIC_LINE_RE.match(line)
+            if not m:
+                continue
+            rail = m.group("rail")
+            kind = m.group("kind")
+            value = float(m.group("value"))
+            if any(rail.startswith(pfx) for pfx in PMIC_EXCLUDED_RAIL_PREFIXES):
+                continue
+            if kind == "A":
+                currents[rail] = value
+            else:
+                voltages[rail] = value
+        total = 0.0
+        for rail, amps in currents.items():
+            volts = voltages.get(rail)
+            if volts is None:
+                continue
+            total += amps * volts
+        return total
+
+    def close(self) -> None:  # symmetry with previous interface
+        pass
 
 
 class _PowerSampler:
-    """Background thread that samples power at regular intervals during the wrk window."""
+    """Background thread that samples PMIC power at regular intervals during the wrk window."""
 
-    def __init__(self, meter: PowerMeter):
-        self._meter = meter
+    def __init__(self, reader: PmicPowerReader):
+        self._reader = reader
         self._samples: list[float] = []
         self._stop = threading.Event()
 
@@ -298,10 +335,10 @@ class _PowerSampler:
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            w = self._meter.read_watts()
+            w = self._reader.read_watts()
             if w > 0:
                 self._samples.append(w)
-            self._stop.wait(POWER_METER_SAMPLE_INTERVAL_S)
+            self._stop.wait(PMIC_SAMPLE_INTERVAL_S)
 
     @property
     def avg_watts(self) -> float:
@@ -621,7 +658,7 @@ def execute_run(
     port: int,
     output_csv: Path,
     system_info: dict,
-    power_meter: "PowerMeter | None" = None,
+    power_reader: "PmicPowerReader | None" = None,
 ) -> None:
     """Execute one benchmark run and append result to CSV."""
     run_id = str(uuid.uuid4())
@@ -643,8 +680,8 @@ def execute_run(
     poller.start()
 
     power_sampler: _PowerSampler | None = None
-    if power_meter is not None and power_meter.enabled:
-        power_sampler = _PowerSampler(power_meter)
+    if power_reader is not None and power_reader.enabled:
+        power_sampler = _PowerSampler(power_reader)
         power_sampler.start()
 
     # Run wrk
@@ -767,12 +804,12 @@ def run_all(args: argparse.Namespace) -> None:
     total = len(plan)
     print(f"[info] Planned {total} runs ({args.warmup} warmup + {args.runs} measured per language × {len(languages)} languages)", flush=True)
 
-    # Instantiate power meter if port is specified
-    power_meter: PowerMeter | None = None
-    if args.power_meter_port:
-        power_meter = PowerMeter(args.power_meter_port, args.power_meter_baud)
-        if not power_meter.enabled:
-            power_meter = None
+    # Instantiate PMIC power reader (enabled unless --no-power)
+    power_reader: PmicPowerReader | None = None
+    if not args.no_power:
+        power_reader = PmicPowerReader(enabled=True)
+        if not power_reader.enabled:
+            power_reader = None
 
     try:
         for i, (lang, run_number, is_warmup) in enumerate(plan, 1):
@@ -785,13 +822,13 @@ def run_all(args: argparse.Namespace) -> None:
                 port=args.port,
                 output_csv=output_csv,
                 system_info=system_info,
-                power_meter=power_meter,
+                power_reader=power_reader,
             )
             # Thermal cooldown between runs (RF4)
             thermal_cooldown(baseline_temp)
     finally:
-        if power_meter is not None:
-            power_meter.close()
+        if power_reader is not None:
+            power_reader.close()
 
     print(f"\n[done] Results written to {output_csv}", flush=True)
 
@@ -814,11 +851,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--languages",
                         default=",".join(ALL_LANGUAGES),
                         help=f"Comma-separated languages to run (default: {','.join(ALL_LANGUAGES)})")
-    parser.add_argument("--power-meter-port", default="",
-                        help="Serial port for USB power meter (e.g. /dev/ttyUSB0). "
-                             "Disabled if not set. Requires: pip install pyserial")
-    parser.add_argument("--power-meter-baud", type=int, default=POWER_METER_BAUD_DEFAULT,
-                        help=f"Baud rate for power meter serial port (default: {POWER_METER_BAUD_DEFAULT})")
+    parser.add_argument("--no-power", action="store_true",
+                        help="Disable PMIC power sampling. "
+                             "By default, power is sampled via `vcgencmd pmic_read_adc` "
+                             "on the Pi 5 (auto-disabled if vcgencmd is unavailable).")
     return parser.parse_args()
 
 
