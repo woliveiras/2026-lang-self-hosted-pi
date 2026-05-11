@@ -28,10 +28,13 @@ import argparse
 import csv
 import os
 import platform
+import random
 import re
 import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -54,13 +57,15 @@ WRK_LUA_SCRIPT = BENCHMARK_DIR / "wrk_post.lua"
 # ---------------------------------------------------------------------------
 
 READINESS_TIMEOUT_S = 10       # RF11: fail if not ready within 10s
-READINESS_POLL_S = 0.25
+READINESS_POLL_S = 0.01        # 10 ms — fast cold-start measurement
 STOP_GRACE_S = 5               # SIGTERM grace period before SIGKILL
 RAM_POLL_INTERVAL_S = 0.1      # RF6: poll every 100 ms
 CPU_POLL_INTERVAL_S = 0.1      # RF7
 THERMAL_ZONE = Path("/sys/class/thermal/thermal_zone0/temp")
 THERMAL_DELTA_C = 5.0
 COOLDOWN_POLL_S = 5.0
+COOLDOWN_MAX_S = 300.0         # Abort cooldown wait after 5 min (ambient drift)
+SERVER_LOG_DIR = Path(tempfile.gettempdir()) / "bench-server-logs"
 CPU_GOVERNOR_PATH = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
 PI_MODEL_PATH = Path("/proc/device-tree/model")
 IS_LINUX = platform.system() == "Linux"
@@ -336,8 +341,9 @@ class _PowerSampler:
     def _run(self) -> None:
         while not self._stop.is_set():
             w = self._reader.read_watts()
-            if w > 0:
-                self._samples.append(w)
+            # Record every sample (including 0.0) when sampler is enabled,
+            # so the average reflects the full wrk window without upward bias.
+            self._samples.append(w)
             self._stop.wait(PMIC_SAMPLE_INTERVAL_S)
 
     @property
@@ -357,10 +363,17 @@ class _CpuSampler:
         self._prev_total: int = 0
 
     def _read_proc_stat(self) -> tuple[int, int] | None:
-        """Returns (proc_jiffies, total_jiffies) or None on error."""
+        """Returns (proc_jiffies, total_jiffies) or None on error.
+
+        Parses /proc/<pid>/stat robustly: the `comm` field (index 1) is
+        wrapped in parentheses and may contain spaces or extra parens.
+        We split everything after the last ')' to get fields[2:] safely.
+        """
         try:
-            fields = Path(f"/proc/{self.pid}/stat").read_text().split()
-            proc_jiffies = int(fields[13]) + int(fields[14])  # utime + stime
+            raw = Path(f"/proc/{self.pid}/stat").read_text()
+            tail = raw[raw.rfind(")") + 2:].split()
+            # After comm, fields are 0-indexed in `tail`. utime=index 11, stime=12.
+            proc_jiffies = int(tail[11]) + int(tail[12])
         except (FileNotFoundError, IndexError, ValueError):
             return None
         try:
@@ -370,21 +383,25 @@ class _CpuSampler:
             return None
         return proc_jiffies, total_jiffies
 
-    def sample_pct(self) -> float:
-        """Return CPU usage % since last sample. 0.0 on first call or error."""
+    def sample_pct(self) -> float | None:
+        """Return CPU usage % since last sample. None on error/first call.
+
+        Note: percentage is relative to total system CPU time across all cores.
+        A single-core-saturated process on a 4-core Pi 5 reads as ~25%.
+        """
         if IS_LINUX:
             reading = self._read_proc_stat()
             if reading is None:
-                return 0.0
+                return None
             proc, total = reading
             if self._prev_proc is None:
                 self._prev_proc = (proc, total)
-                return 0.0
+                return None
             d_proc = proc - self._prev_proc[0]
             d_total = total - self._prev_proc[1]
             self._prev_proc = (proc, total)
-            if d_total == 0:
-                return 0.0
+            if d_total <= 0:
+                return None
             return min(100.0 * d_proc / d_total, 100.0)
         else:
             try:
@@ -394,7 +411,7 @@ class _CpuSampler:
                 )
                 return float(out.strip())
             except (subprocess.CalledProcessError, ValueError, FileNotFoundError):
-                return 0.0
+                return None
 
 # ---------------------------------------------------------------------------
 # RAM/CPU poller (background thread during wrk)
@@ -424,7 +441,8 @@ class _MetricsPoller:
             if rss > self.peak_rss_kb:
                 self.peak_rss_kb = rss
             cpu = self._sampler.sample_pct()
-            if cpu > 0:
+            if cpu is not None:
+                # Keep all valid samples (including 0.0) to avoid upward bias.
                 self.cpu_samples.append(cpu)
             time.sleep(RAM_POLL_INTERVAL_S)
 
@@ -443,23 +461,65 @@ class _MetricsPoller:
 # ---------------------------------------------------------------------------
 
 def _check_binary(config: dict, language: str) -> None:
-    """Exit non-zero if binary is missing. (RF11 / AC5)"""
+    """Exit non-zero if binary is missing or not executable. (RF11 / AC5)"""
     binary: Path = config["binary"]
     if not binary.exists():
         print(f"[ERROR] Binary not found for '{language}': {binary}", file=sys.stderr)
         sys.exit(1)
+    # nodejs/python entrypoints are scripts launched via interpreter; skip +x check.
+    if language in ("go", "rust", "dotnet") and not os.access(binary, os.X_OK):
+        print(
+            f"[ERROR] Binary not executable for '{language}': {binary} "
+            f"(run: chmod +x {binary})",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+def _tcp_ready(host: str, port: int, timeout_s: float = 0.05) -> bool:
+    """Return True if a TCP connection to (host, port) succeeds quickly."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except (OSError, socket.timeout):
+        return False
+
+
+def _http_get_ok(host: str, port: int, path: str, timeout_s: float = 1.0) -> bool:
+    """Minimal HTTP GET; True if a 2xx response is received."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s) as s:
+            s.settimeout(timeout_s)
+            req = (
+                f"GET {path} HTTP/1.0\r\nHost: {host}\r\n"
+                "Connection: close\r\n\r\n"
+            ).encode()
+            s.sendall(req)
+            buf = b""
+            while len(buf) < 64:
+                chunk = s.recv(64 - len(buf))
+                if not chunk:
+                    break
+                buf += chunk
+            return buf.startswith(b"HTTP/1.") and b" 2" in buf[:14]
+    except (OSError, socket.timeout):
+        return False
 
 
 def start_server(
     config: dict, language: str, port: int
-) -> tuple["subprocess.Popen[bytes]", float]:
+) -> tuple["subprocess.Popen[bytes]", float, Path]:
     """
     Start the server and wait for readiness.
-    Returns (process, startup_seconds).
+    Returns (process, startup_seconds, stderr_log_path).
     Exits non-zero if server not ready within READINESS_TIMEOUT_S. (RF11)
     """
     env = {**os.environ, **config.get("env", {})}
     cwd = config.get("cwd")
+
+    SERVER_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    log_path = SERVER_LOG_DIR / f"{language}-{int(time.time())}-{os.getpid()}.log"
+    log_fh = open(log_path, "wb")
 
     t_start = time.monotonic()
     try:
@@ -467,34 +527,30 @@ def start_server(
             config["cmd"],
             env=env,
             cwd=cwd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
             start_new_session=True,  # puts server + children in own process group
         )
     except OSError as exc:
+        log_fh.close()
         print(
             f"[ERROR] Failed to start '{language}' server: {exc}",
             file=sys.stderr,
         )
         sys.exit(1)
 
-    readiness_url = f"http://127.0.0.1:{port}/items"
     deadline = time.monotonic() + READINESS_TIMEOUT_S
+    host = "127.0.0.1"
 
     while time.monotonic() < deadline:
-        try:
-            result = subprocess.run(
-                ["curl", "-sf", "-o", "/dev/null", "-w", "%{http_code}", readiness_url],
-                capture_output=True, text=True, timeout=2,
-            )
-            if result.stdout.strip() == "200":
-                startup_s = time.monotonic() - t_start
-                return proc, startup_s
-        except (subprocess.TimeoutExpired, FileNotFoundError):
-            pass
+        if _tcp_ready(host, port) and _http_get_ok(host, port, "/items"):
+            startup_s = time.monotonic() - t_start
+            return proc, startup_s, log_path
         if proc.poll() is not None:
+            log_fh.flush()
             print(
-                f"[ERROR] '{language}' server exited early (code {proc.returncode})",
+                f"[ERROR] '{language}' server exited early (code {proc.returncode}). "
+                f"See {log_path}",
                 file=sys.stderr,
             )
             sys.exit(1)
@@ -502,8 +558,10 @@ def start_server(
 
     proc.kill()
     proc.wait()
+    log_fh.close()
     print(
-        f"[ERROR] '{language}' server did not respond within {READINESS_TIMEOUT_S}s",
+        f"[ERROR] '{language}' server did not respond within {READINESS_TIMEOUT_S}s. "
+        f"See {log_path}",
         file=sys.stderr,
     )
     sys.exit(1)
@@ -538,19 +596,29 @@ def stop_server(proc: "subprocess.Popen[bytes]") -> None:
 # ---------------------------------------------------------------------------
 
 def thermal_cooldown(baseline_c: float) -> None:
-    """Block until temperature drops to within THERMAL_DELTA_C of baseline."""
+    """Block until temperature drops to within THERMAL_DELTA_C of baseline.
+
+    Bounded by COOLDOWN_MAX_S to prevent indefinite stalls if ambient
+    temperature drifts upward over a long session.
+    """
     if not IS_LINUX:
         return
     threshold = baseline_c + THERMAL_DELTA_C
-    while True:
+    deadline = time.monotonic() + COOLDOWN_MAX_S
+    while time.monotonic() < deadline:
         current = get_temperature_c()
         if current <= threshold:
             return
         print(
-            f"  [cooldown] {current:.1f}°C > {threshold:.1f}°C — waiting {COOLDOWN_POLL_S:.0f}s...",
+            f"  [cooldown] {current:.1f}°C > {threshold:.1f}°C - waiting {COOLDOWN_POLL_S:.0f}s...",
             flush=True,
         )
         time.sleep(COOLDOWN_POLL_S)
+    print(
+        f"  [cooldown] WARNING: did not reach {threshold:.1f}°C within {COOLDOWN_MAX_S:.0f}s; "
+        f"continuing anyway (current={get_temperature_c():.1f}°C)",
+        flush=True,
+    )
 
 # ---------------------------------------------------------------------------
 # wrk integration (RF5)
@@ -561,16 +629,42 @@ _WRK_CONNECTIONS = 50
 _WRK_DURATION = "30s"
 
 
+class WrkError(RuntimeError):
+    """Raised when wrk fails or its output cannot be parsed.
+
+    The harness treats this as fatal for the current run; the row is
+    NOT written to the CSV to avoid contaminating the dataset with zeros.
+    """
+
+
 def _parse_wrk_output(output: str) -> dict:
     """
     Parse wrk -L stdout.
-    Returns rps, p50_ms, p75_ms, p90_ms, p99_ms, errors.
+    Returns rps, p50_ms, p75_ms, p90_ms, p99_ms, errors, requests, duration_s.
+    Raises WrkError if Requests/sec line is missing (indicates wrk failure).
     """
-    result = {"rps": 0.0, "p50_ms": 0.0, "p75_ms": 0.0, "p90_ms": 0.0, "p99_ms": 0.0, "errors": 0}
+    result = {
+        "rps": 0.0, "p50_ms": 0.0, "p75_ms": 0.0, "p90_ms": 0.0, "p99_ms": 0.0,
+        "errors": 0, "requests": 0, "duration_s": 0.0,
+    }
 
     m = re.search(r"Requests/sec:\s+([\d.]+)", output)
+    if not m:
+        raise WrkError("wrk output missing 'Requests/sec' line")
+    result["rps"] = float(m.group(1))
+
+    # "  123456 requests in 30.01s, 12.34MB read"
+    m = re.search(r"(\d+)\s+requests in\s+([\d.]+)([smh])", output)
     if m:
-        result["rps"] = float(m.group(1))
+        n = int(m.group(1))
+        dur = float(m.group(2))
+        unit = m.group(3)
+        if unit == "m":
+            dur *= 60.0
+        elif unit == "h":
+            dur *= 3600.0
+        result["requests"] = n
+        result["duration_s"] = dur
 
     # wrk -L percentile table: "  50.000%   1.23ms" or "  50.000%   1.23s"
     for m in re.finditer(r"\s+([\d.]+)%\s+([\d.]+)(ms|s|us)", output):
@@ -599,7 +693,7 @@ def _parse_wrk_output(output: str) -> dict:
 
 
 def run_wrk(port: int) -> dict:
-    """Run wrk and return parsed metrics."""
+    """Run wrk and return parsed metrics. Raises WrkError on failure."""
     url = f"http://127.0.0.1:{port}/items"
     cmd = [
         "wrk",
@@ -612,12 +706,15 @@ def run_wrk(port: int) -> dict:
     ]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        return _parse_wrk_output(out.stdout)
-    except subprocess.TimeoutExpired:
-        print("  [WARNING] wrk timed out", flush=True)
-    except FileNotFoundError:
-        print("  [ERROR] wrk not found — install with: sudo apt install wrk", flush=True)
-    return {"rps": 0.0, "p50_ms": 0.0, "p75_ms": 0.0, "p90_ms": 0.0, "p99_ms": 0.0, "errors": 0}
+    except subprocess.TimeoutExpired as exc:
+        raise WrkError("wrk timed out") from exc
+    except FileNotFoundError as exc:
+        raise WrkError("wrk not found - install with: sudo apt install wrk") from exc
+    if out.returncode != 0:
+        raise WrkError(
+            f"wrk exited with code {out.returncode}: {out.stderr.strip()[:200]}"
+        )
+    return _parse_wrk_output(out.stdout)
 
 # ---------------------------------------------------------------------------
 # Binary size (RF9)
@@ -682,10 +779,10 @@ def execute_run(
     print(f"  [{language}] {label} — seeding DB...", flush=True)
     reseed_db()
 
-    print(f"  [{language}] {label} — starting server...", flush=True)
-    proc, startup_s = start_server(config, language, port)
+    print(f"  [{language}] {label} - starting server...", flush=True)
+    proc, startup_s, log_path = start_server(config, language, port)
     pid = proc.pid
-    print(f"  [{language}] {label} — ready in {startup_s:.3f}s (pid={pid})", flush=True)
+    print(f"  [{language}] {label} - ready in {startup_s:.3f}s (pid={pid})", flush=True)
 
     binary_size_bytes = get_binary_size_bytes(config)
 
@@ -699,8 +796,20 @@ def execute_run(
         power_sampler.start()
 
     # Run wrk
-    print(f"  [{language}] {label} — running wrk...", flush=True)
-    wrk = run_wrk(port)
+    print(f"  [{language}] {label} - running wrk...", flush=True)
+    try:
+        wrk = run_wrk(port)
+    except WrkError as exc:
+        poller.stop()
+        if power_sampler is not None:
+            power_sampler.stop()
+        stop_server(proc)
+        print(
+            f"  [{language}] {label} - FAILED: {exc}. "
+            f"Row skipped. Server log: {log_path}",
+            file=sys.stderr, flush=True,
+        )
+        return
 
     # Stop pollers
     poller.stop()
@@ -713,7 +822,7 @@ def execute_run(
 
     _power_str = f" power={avg_power_w:.2f}W" if avg_power_w > 0 else ""
     print(
-        f"  [{language}] {label} — "
+        f"  [{language}] {label} - "
         f"rps={wrk['rps']:.0f} p50={wrk['p50_ms']:.1f}ms p99={wrk['p99_ms']:.1f}ms "
         f"RAM={ram_peak_mb:.1f}MB CPU={cpu_avg_pct:.1f}%{_power_str}",
         flush=True,
@@ -722,12 +831,12 @@ def execute_run(
     # Stop server (RF12)
     stop_server(proc)
 
-    # Derived metrics
+    # Derived metrics — use wrk-reported requests/duration (more accurate than rps*nominal_dur)
     rps_per_mb = wrk["rps"] / ram_peak_mb if ram_peak_mb > 0 else 0.0
-    wrk_dur_s = float(_WRK_DURATION.rstrip("s"))
-    n_requests = wrk["rps"] * wrk_dur_s
+    actual_dur_s = wrk["duration_s"] or float(_WRK_DURATION.rstrip("s"))
+    n_requests = wrk["requests"] or (wrk["rps"] * actual_dur_s)
     energy_per_req_mj = (
-        (avg_power_w * wrk_dur_s / n_requests) * 1000.0
+        (avg_power_w * actual_dur_s / n_requests) * 1000.0
         if avg_power_w > 0 and n_requests > 0
         else 0.0
     )
@@ -761,15 +870,17 @@ def execute_run(
 # ---------------------------------------------------------------------------
 
 def build_run_plan(
-    languages: list[str], runs: int, warmup: int
+    languages: list[str], runs: int, warmup: int, seed: int
 ) -> list[tuple[str, int, bool]]:
     """
     Returns list of (language, run_number, is_warmup).
     Warmup runs come first (run_number 1..warmup, is_warmup=True).
     Measured runs (run_number 1..runs, is_warmup=False) are randomized
     across languages to reduce position bias (RF3).
+
+    The shuffle uses a deterministic seed for reproducibility of the
+    replication package; the chosen seed is logged by run_all().
     """
-    import random
     plan: list[tuple[str, int, bool]] = []
 
     # Warmup first for each language (not shuffled — consistent ordering)
@@ -777,12 +888,13 @@ def build_run_plan(
         for i in range(1, warmup + 1):
             plan.append((lang, i, True))
 
-    # Measured runs shuffled
+    # Measured runs shuffled with a seeded RNG
     measured: list[tuple[str, int, bool]] = []
     for lang in languages:
         for i in range(1, runs + 1):
             measured.append((lang, i, False))
-    random.shuffle(measured)
+    rng = random.Random(seed)
+    rng.shuffle(measured)
     plan.extend(measured)
 
     return plan
@@ -813,8 +925,9 @@ def run_all(args: argparse.Namespace) -> None:
 
     baseline_temp = get_temperature_c()
     print(f"[info] Baseline temperature: {baseline_temp:.1f}°C", flush=True)
+    print(f"[info] Shuffle seed: {args.seed}", flush=True)
 
-    plan = build_run_plan(languages, args.runs, args.warmup)
+    plan = build_run_plan(languages, args.runs, args.warmup, args.seed)
     total = len(plan)
     print(f"[info] Planned {total} runs ({args.warmup} warmup + {args.runs} measured per language × {len(languages)} languages)", flush=True)
 
@@ -869,6 +982,9 @@ def parse_args() -> argparse.Namespace:
                         help="Disable PMIC power sampling. "
                              "By default, power is sampled via `vcgencmd pmic_read_adc` "
                              "on the Pi 5 (auto-disabled if vcgencmd is unavailable).")
+    parser.add_argument("--seed", type=int, default=42,
+                        help="RNG seed for the measured-run shuffle (default: 42). "
+                             "Fixed for reproducibility of the replication package.")
     return parser.parse_args()
 
 
