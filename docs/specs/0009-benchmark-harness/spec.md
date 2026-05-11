@@ -43,10 +43,10 @@ wrk Lua payload script for `POST /items`).
 |---|---|
 | RF1 | Harness runs each server N=30 times with 3 warmup runs discarded (configurable via `--runs` and `--warmup` flags) |
 | RF2 | Harness re-seeds the database (`setup_db.py`) before each measured run |
-| RF3 | Server order within each repetition is randomized (to prevent position bias) |
-| RF4 | Harness waits for a thermal cooldown between runs: CPU idle until core temp ≤ baseline + 5°C |
+| RF3 | Server order within each repetition is randomized via a deterministic seeded shuffle (`--seed`, default 42) to prevent position bias while remaining reproducible |
+| RF4 | Harness waits for a thermal cooldown between runs: CPU idle until core temp ≤ baseline + 5°C (bounded by a 5 min safety timeout) |
 | RF5 | `wrk` is called with `-t4 -c50 -d30s -L` and the Lua script `benchmark/wrk_post.lua` |
-| RF6 | RAM peak is measured as the maximum RSS from `/proc/<pid>/status` polled every 100 ms |
+| RF6 | RAM peak is measured as the maximum RSS from `/proc/<pid>/status` polled every 100 ms during the wrk window; RAM idle is sampled once after a 2 s settle window post-readiness, before traffic |
 | RF7 | CPU usage is measured as the average across the wrk window via `/proc/<pid>/stat` |
 | RF8 | Startup time is measured as wall-clock time from process launch to first successful `GET /` (or `GET /items`) response |
 | RF9 | Binary size is recorded from `os.path.getsize()` before each run |
@@ -56,14 +56,15 @@ wrk Lua payload script for `POST /items`).
 
 ## Contracts
 
-### CSV schema (20 columns)
+### CSV schema (23 columns)
 
 ```
 run_id, language, run_number, is_warmup,
 rps, p50_ms, p75_ms, p90_ms, p99_ms, errors,
-ram_peak_mb, cpu_avg_pct,
+ram_idle_mb, ram_peak_mb, cpu_avg_pct,
 startup_s, binary_size_bytes,
 rps_per_mb,
+avg_power_w, energy_per_req_mj,
 cpu_governor, swap_mb, pi_model, kernel_version,
 timestamp_utc
 ```
@@ -76,17 +77,22 @@ timestamp_utc
 | `is_warmup` | bool | `true` for warmup runs |
 | `rps` | float | Requests per second from wrk |
 | `p50_ms` … `p99_ms` | float | Latency percentiles from wrk |
-| `errors` | int | Non-2xx/3xx responses from wrk |
-| `ram_peak_mb` | float | Peak RSS during wrk window |
-| `cpu_avg_pct` | float | Average CPU % during wrk window |
-| `startup_s` | float | Seconds from launch to first healthy response |
-| `binary_size_bytes` | int | Binary file size |
+| `errors` | int | Non-2xx/3xx responses + socket errors from wrk |
+| `ram_idle_mb` | float | RSS sampled once after a 2s settle window post-readiness, before any benchmark traffic |
+| `ram_peak_mb` | float | Peak RSS during wrk window (polled every 100ms) |
+| `cpu_avg_pct` | float | Average CPU % during wrk window (aggregate of all cores; single-core saturation reads ~25% on 4-core Pi 5) |
+| `startup_s` | float | Seconds from launch to first 2xx response (TCP+HTTP probe via socket, polled every 10ms) |
+| `binary_size_bytes` | int | Binary file size (`os.path.getsize()`) |
 | `rps_per_mb` | float | Derived: `rps / ram_peak_mb` |
+| `avg_power_w` | float | Mean SoC power during wrk window via `vcgencmd pmic_read_adc` at 1Hz (0 if `--no-power` or vcgencmd unavailable) |
+| `energy_per_req_mj` | float | `(avg_power_w × wrk_duration_s) / wrk_request_count × 1000` (both duration and request count read from wrk output) |
 | `cpu_governor` | string | e.g., `performance` |
 | `swap_mb` | int | Swap used at start of run (should be 0) |
 | `pi_model` | string | From `/proc/device-tree/model` |
 | `kernel_version` | string | From `uname -r` |
 | `timestamp_utc` | ISO-8601 | Wall-clock start of run |
+
+> Runs in which `wrk` fails (timeout, non-zero exit code, missing `Requests/sec` line) are **not** written to the CSV. Server stderr is captured to `$TMPDIR/bench-server-logs/<lang>-<ts>-<pid>.log` for post-hoc diagnosis.
 
 ### wrk Lua script (`benchmark/wrk_post.lua`)
 
@@ -122,7 +128,7 @@ Options:
 ## Acceptance criteria
 
 - [ ] AC1: Running `python3 benchmark/benchmark.py --runs 1 --warmup 0 --languages go` produces a CSV with exactly 1 row for Go
-- [ ] AC2: CSV contains all 20 columns in the correct order
+- [ ] AC2: CSV contains all 23 columns in the correct order
 - [ ] AC3: `rps_per_mb` equals `rps / ram_peak_mb` for every row
 - [ ] AC4: `is_warmup` is `false` for all rows when `--warmup 0` is used
 - [ ] AC5: Harness exits non-zero and prints an error if a server binary is missing
