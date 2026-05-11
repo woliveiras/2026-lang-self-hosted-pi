@@ -577,6 +577,7 @@ def stop_server(proc: "subprocess.Popen[bytes]") -> None:
     children are terminated before setup_db runs.
     """
     if proc.poll() is not None:
+        _wait_db_unlocked()
         return
     try:
         pgid = os.getpgid(proc.pid)
@@ -591,6 +592,33 @@ def stop_server(proc: "subprocess.Popen[bytes]") -> None:
         except (ProcessLookupError, PermissionError):
             pass
         proc.wait()
+    _wait_db_unlocked()
+
+
+def _wait_db_unlocked(timeout_s: float = 5.0) -> None:
+    """Poll the benchmark DB file until no process holds an exclusive lock.
+
+    Even after SIGTERM/SIGKILL on the server's process group, child workers
+    (e.g. granian) may take a short moment to flush and release file locks.
+    We attempt a quick BEGIN IMMEDIATE on the database; success means no
+    writer holds the lock, so the next setup_db.py call will not collide.
+    """
+    import sqlite3 as _sqlite3
+    db_path = DATA_DIR / "benchmark.db"
+    if not db_path.exists():
+        return
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            con = _sqlite3.connect(str(db_path), timeout=0.5)
+            try:
+                con.execute("BEGIN IMMEDIATE")
+                con.rollback()
+                return
+            finally:
+                con.close()
+        except _sqlite3.OperationalError:
+            time.sleep(0.1)
 
 # ---------------------------------------------------------------------------
 # Thermal cooldown (RF4)
@@ -732,14 +760,25 @@ def get_binary_size_bytes(config: dict) -> int:
 # Database re-seed (RF2)
 # ---------------------------------------------------------------------------
 
-def reseed_db() -> None:
+def reseed_db() -> bool:
+    """Re-seed the benchmark DB. Returns True on success, False on failure.
+
+    Non-fatal: a failure here (e.g. 'database is locked' that persists past
+    all retries) skips the current run rather than killing the whole session.
+    The skipped run produces no CSV row.
+    """
     result = subprocess.run(
         [sys.executable, str(SETUP_DB_SCRIPT)],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
-        print(f"[ERROR] setup_db.py failed:\n{result.stderr}", file=sys.stderr)
-        sys.exit(1)
+        print(
+            f"[WARN] setup_db.py failed (returncode={result.returncode}); "
+            f"skipping this run.\n{result.stderr.strip()[:500]}",
+            file=sys.stderr, flush=True,
+        )
+        return False
+    return True
 
 # ---------------------------------------------------------------------------
 # CSV output (RF10)
@@ -778,7 +817,8 @@ def execute_run(
 
     label = "warmup" if is_warmup else f"run {run_number}"
     print(f"  [{language}] {label} — seeding DB...", flush=True)
-    reseed_db()
+    if not reseed_db():
+        return
 
     print(f"  [{language}] {label} - starting server...", flush=True)
     proc, startup_s, log_path = start_server(config, language, port)
