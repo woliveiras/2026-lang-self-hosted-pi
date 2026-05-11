@@ -152,24 +152,16 @@ profile required by the Pi 5.
 ### Install tools on the Pi
 
 ```bash
-sudo apt update && sudo apt install -y wrk curl python3 python3-venv
+# wrk (not managed by mise)
+sudo apt update && sudo apt install -y wrk curl
 
-# Node.js 24
-curl -fsSL https://deb.nodesource.com/setup_24.x | sudo bash -
-sudo apt install -y nodejs
+# mise — manages Go, Rust, Python, Node.js, and .NET versions from mise.toml
+curl https://mise.run | sh
+echo 'eval "$(~/.local/bin/mise activate bash)"' >> ~/.bashrc
+source ~/.bashrc
 
-# .NET 10
-wget https://dot.net/v1/dotnet-install.sh && bash dotnet-install.sh --channel 10.0
-echo 'export PATH=$PATH:$HOME/.dotnet' >> ~/.bashrc && source ~/.bashrc
-
-# Go 1.26.2
-wget https://go.dev/dl/go1.26.2.linux-arm64.tar.gz
-sudo tar -C /usr/local -xzf go1.26.2.linux-arm64.tar.gz
-echo 'export PATH=$PATH:/usr/local/go/bin' >> ~/.bashrc && source ~/.bashrc
-
-# Rust
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-source ~/.cargo/env
+# Install all toolchains declared in mise.toml
+mise install
 ```
 
 ### Build all servers
