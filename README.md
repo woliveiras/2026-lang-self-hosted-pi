@@ -234,6 +234,31 @@ python3 benchmark/benchmark.py --runs 30 --warmup 3 --no-power
 
 ---
 
+## B.1 — Retrieve data from the Pi
+
+After the benchmark completes, copy the CSV to your development machine:
+
+```bash
+# From macOS (replace IP/hostname as needed)
+scp pi@pi.local:/home/pi/2026-lang-self-hosted-pi/data/benchmarks.csv data/benchmarks.csv
+```
+
+Verify integrity:
+
+```bash
+wc -l data/benchmarks.csv                            # expected: 166 (1 header + 5 langs × 33 runs)
+head -1 data/benchmarks.csv | tr ',' '\n' | wc -l    # expected: 23 columns
+awk -F, 'NR>1 && $4=="false" {print $2}' data/benchmarks.csv | sort | uniq -c  # expected: 30 per language
+```
+
+Optionally, retrieve server stderr logs (useful if any run was skipped):
+
+```bash
+scp -r pi@pi.local:/tmp/bench-server-logs ./bench-server-logs
+```
+
+---
+
 ## C — Statistical analysis
 
 ```bash

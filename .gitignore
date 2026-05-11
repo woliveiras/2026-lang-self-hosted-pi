@@ -27,3 +27,4 @@ data/*.csv
 data/*.db
 benchmark.db-shm
 benchmark.db-wal
+bench-server-logs/
