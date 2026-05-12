@@ -10,10 +10,7 @@ var dbPath = Environment.GetEnvironmentVariable("DB_PATH") ?? "../../data/benchm
 // ── Database setup ─────────────────────────────────────────────────────────
 // Run schema init once at startup with a dedicated connection, then close it.
 // Each request opens its own connection — SqliteConnection is not thread-safe.
-{
-    using var initConn = OpenDb(dbPath);
-    SetupPragmas(initConn);
-}
+InitSchema(dbPath);
 
 // ── App setup ──────────────────────────────────────────────────────────────
 
@@ -96,6 +93,23 @@ static SqliteConnection OpenDb(string path)
 {
     var conn = new SqliteConnection($"Data Source={path}");
     conn.Open();
+    // busy_timeout is per-connection in SQLite — must be set on every new connection.
+    using var bt = conn.CreateCommand();
+    bt.CommandText = "PRAGMA busy_timeout=5000";
+    bt.ExecuteNonQuery();
+    return conn;
+}
+
+static void InitSchema(string path)
+{
+    using var conn = new SqliteConnection($"Data Source={path}");
+    conn.Open();
+    using var wal = conn.CreateCommand();
+    wal.CommandText = "PRAGMA journal_mode=WAL";
+    wal.ExecuteNonQuery();
+    using var bt = conn.CreateCommand();
+    bt.CommandText = "PRAGMA busy_timeout=5000";
+    bt.ExecuteNonQuery();
     using var cmd = conn.CreateCommand();
     cmd.CommandText = """
         CREATE TABLE IF NOT EXISTS items (
@@ -105,18 +119,6 @@ static SqliteConnection OpenDb(string path)
         )
         """;
     cmd.ExecuteNonQuery();
-    return conn;
-}
-
-static void SetupPragmas(SqliteConnection conn)
-{
-    // WAL mode + busy_timeout: reduces SQLITE_BUSY errors under concurrent load.
-    using var wal = conn.CreateCommand();
-    wal.CommandText = "PRAGMA journal_mode=WAL";
-    wal.ExecuteNonQuery();
-    using var bt = conn.CreateCommand();
-    bt.CommandText = "PRAGMA busy_timeout=5000";
-    bt.ExecuteNonQuery();
 }
 
 // ── Models ─────────────────────────────────────────────────────────────────
