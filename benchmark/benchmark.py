@@ -197,16 +197,23 @@ def get_temperature_c() -> float:
 # Process metrics
 # ---------------------------------------------------------------------------
 
-def _read_proc_status_rss_kb(pid: int) -> int:
-    """Read VmRSS from /proc/<pid>/status in kB."""
+# Page size in kB for /proc/<pid>/statm RSS conversion.
+_PAGE_SIZE_KB = os.sysconf("SC_PAGE_SIZE") // 1024 if IS_LINUX else 0
+
+
+def _read_proc_statm_rss_kb(pid: int) -> int:
+    """Read RSS from /proc/<pid>/statm (field 1, in pages).
+
+    Uses statm (single-line numeric format) instead of parsing VmRSS from
+    /proc/<pid>/status, which can return truncated content on some
+    kernel/Python combinations.
+    """
     try:
-        text = Path(f"/proc/{pid}/status").read_text()
-        for line in text.splitlines():
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1])
-    except (FileNotFoundError, ValueError, PermissionError):
-        pass
-    return 0
+        raw = open(f"/proc/{pid}/statm", "rb").read()
+        resident_pages = int(raw.split()[1])
+        return resident_pages * _PAGE_SIZE_KB
+    except (FileNotFoundError, IndexError, ValueError, PermissionError):
+        return 0
 
 
 def _read_ps_rss_kb(pid: int) -> int:
@@ -222,7 +229,7 @@ def _read_ps_rss_kb(pid: int) -> int:
 
 def read_rss_kb(pid: int) -> int:
     if IS_LINUX:
-        return _read_proc_status_rss_kb(pid)
+        return _read_proc_statm_rss_kb(pid)
     return _read_ps_rss_kb(pid)
 
 
@@ -369,16 +376,20 @@ class _CpuSampler:
         Parses /proc/<pid>/stat robustly: the `comm` field (index 1) is
         wrapped in parentheses and may contain spaces or extra parens.
         We split everything after the last ')' to get fields[2:] safely.
+
+        Uses binary-mode open() to avoid truncated reads on procfs
+        (same issue as /proc/<pid>/status on Python 3.13 + Linux 6.12 aarch64).
         """
         try:
-            raw = Path(f"/proc/{self.pid}/stat").read_text()
+            raw = open(f"/proc/{self.pid}/stat", "rb").read().decode("ascii")
             tail = raw[raw.rfind(")") + 2:].split()
             # After comm, fields are 0-indexed in `tail`. utime=index 11, stime=12.
             proc_jiffies = int(tail[11]) + int(tail[12])
         except (FileNotFoundError, IndexError, ValueError):
             return None
         try:
-            cpu_fields = Path("/proc/stat").read_text().splitlines()[0].split()[1:]
+            cpu_raw = open("/proc/stat", "rb").read().decode("ascii")
+            cpu_fields = cpu_raw.splitlines()[0].split()[1:]
             total_jiffies = sum(int(x) for x in cpu_fields)
         except (FileNotFoundError, ValueError, IndexError):
             return None
@@ -544,9 +555,9 @@ def start_server(
     host = "127.0.0.1"
 
     while time.monotonic() < deadline:
-        if _tcp_ready(host, port) and _http_get_ok(host, port, "/items"):
-            startup_s = time.monotonic() - t_start
-            return proc, startup_s, log_path
+        # Check process health FIRST: if the server died (e.g. port conflict
+        # with an orphan from a previous run), we must not accept a readiness
+        # probe answered by that stale process.
         if proc.poll() is not None:
             log_fh.flush()
             print(
@@ -555,6 +566,9 @@ def start_server(
                 file=sys.stderr,
             )
             sys.exit(1)
+        if _tcp_ready(host, port) and _http_get_ok(host, port, "/items"):
+            startup_s = time.monotonic() - t_start
+            return proc, startup_s, log_path
         time.sleep(READINESS_POLL_S)
 
     proc.kill()
@@ -654,7 +668,7 @@ def thermal_cooldown(baseline_c: float) -> None:
 # ---------------------------------------------------------------------------
 
 _WRK_THREADS = 4
-_WRK_CONNECTIONS = 50
+_WRK_CONNECTIONS = 30
 _WRK_DURATION = "30s"
 
 # Remote wrk configuration (set via --remote-wrk wait)
@@ -1098,8 +1112,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42,
                         help="RNG seed for the measured-run shuffle (default: 42). "
                              "Fixed for reproducibility of the replication package.")
-    parser.add_argument("--connections", type=int, default=50,
-                        help="Number of concurrent wrk connections (default: 50). "
+    parser.add_argument("--connections", type=int, default=30,
+                        help="Number of concurrent wrk connections (default: 30). "
                              "Reduce to eliminate HTTP errors in slower runtimes.")
     parser.add_argument("--remote-wrk", choices=["wait"],
                         help="Offload wrk to a remote machine. "
