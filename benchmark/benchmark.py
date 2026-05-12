@@ -808,6 +808,11 @@ def _run_wrk_wait(port: int) -> dict:
     while time.monotonic() < deadline:
         if _WRK_RESULT_FILE.exists():
             output = _WRK_RESULT_FILE.read_text()
+            # Guard against reading a partially-written file (the writer
+            # uses atomic rename, but belt-and-suspenders).
+            if not output.strip():
+                time.sleep(_WRK_WAIT_POLL_S)
+                continue
             _WRK_REQUEST_FILE.unlink(missing_ok=True)
             _WRK_RESULT_FILE.unlink(missing_ok=True)
             if output.startswith("ERROR:"):

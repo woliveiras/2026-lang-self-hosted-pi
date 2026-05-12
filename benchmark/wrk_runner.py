@@ -46,9 +46,15 @@ def ssh_read_file(pi_host: str, path: str) -> str | None:
 
 
 def ssh_write_file(pi_host: str, path: str, content: str) -> bool:
-    """Write content to a file on the Pi via SSH."""
+    """Write content to a file on the Pi via SSH (atomic).
+
+    Writes to a temp file first, then renames to the target path.
+    This prevents the reader from seeing a partially-written (or empty)
+    file due to shell redirection creating the file before cat writes.
+    """
+    tmp = path + ".tmp"
     result = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", pi_host, f"cat > {path}"],
+        ["ssh", "-o", "BatchMode=yes", pi_host, f"cat > {tmp} && mv {tmp} {path}"],
         input=content, capture_output=True, text=True, timeout=10,
     )
     return result.returncode == 0
