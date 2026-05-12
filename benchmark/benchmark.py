@@ -201,6 +201,25 @@ def get_temperature_c() -> float:
 _PAGE_SIZE_KB = os.sysconf("SC_PAGE_SIZE") // 1024 if IS_LINUX else 0
 
 
+def _get_pgroup_pids(pid: int) -> list[int]:
+    """Return all PIDs in the process group rooted at *pid*.
+
+    Servers like granian spawn child worker processes that do the real work.
+    We need to aggregate RSS and CPU across the entire group.
+    """
+    pids = [pid]
+    try:
+        out = subprocess.check_output(
+            ["pgrep", "-P", str(pid)], text=True, stderr=subprocess.DEVNULL,
+        )
+        for line in out.strip().splitlines():
+            child = int(line.strip())
+            pids.append(child)
+    except (subprocess.CalledProcessError, ValueError, FileNotFoundError):
+        pass
+    return pids
+
+
 def _read_proc_statm_rss_kb(pid: int) -> int:
     """Read RSS from /proc/<pid>/statm (field 1, in pages).
 
@@ -228,8 +247,9 @@ def _read_ps_rss_kb(pid: int) -> int:
 
 
 def read_rss_kb(pid: int) -> int:
+    """Sum RSS across the process and all its direct children."""
     if IS_LINUX:
-        return _read_proc_statm_rss_kb(pid)
+        return sum(_read_proc_statm_rss_kb(p) for p in _get_pgroup_pids(pid))
     return _read_ps_rss_kb(pid)
 
 
@@ -363,30 +383,31 @@ class _PowerSampler:
 
 # CPU usage via /proc/<pid>/stat (Linux) or ps (macOS)
 class _CpuSampler:
-    """Samples CPU usage for a given PID."""
+    """Samples CPU usage for a PID and all its direct children."""
 
     def __init__(self, pid: int):
         self.pid = pid
         self._prev_proc: tuple[int, int] | None = None   # (utime+stime, total_cpu)
         self._prev_total: int = 0
 
+    @staticmethod
+    def _proc_jiffies(pid: int) -> int:
+        """Return utime+stime for a single PID, or 0 on error."""
+        try:
+            raw = open(f"/proc/{pid}/stat", "rb").read().decode("ascii")
+            tail = raw[raw.rfind(")") + 2:].split()
+            return int(tail[11]) + int(tail[12])
+        except (FileNotFoundError, IndexError, ValueError):
+            return 0
+
     def _read_proc_stat(self) -> tuple[int, int] | None:
         """Returns (proc_jiffies, total_jiffies) or None on error.
 
-        Parses /proc/<pid>/stat robustly: the `comm` field (index 1) is
-        wrapped in parentheses and may contain spaces or extra parens.
-        We split everything after the last ')' to get fields[2:] safely.
-
-        Uses binary-mode open() to avoid truncated reads on procfs
-        (same issue as /proc/<pid>/status on Python 3.13 + Linux 6.12 aarch64).
+        Sums jiffies across the process and all direct children so that
+        multi-process servers (e.g. granian workers) are measured correctly.
         """
-        try:
-            raw = open(f"/proc/{self.pid}/stat", "rb").read().decode("ascii")
-            tail = raw[raw.rfind(")") + 2:].split()
-            # After comm, fields are 0-indexed in `tail`. utime=index 11, stime=12.
-            proc_jiffies = int(tail[11]) + int(tail[12])
-        except (FileNotFoundError, IndexError, ValueError):
-            return None
+        pids = _get_pgroup_pids(self.pid)
+        proc_jiffies = sum(self._proc_jiffies(p) for p in pids)
         try:
             cpu_raw = open("/proc/stat", "rb").read().decode("ascii")
             cpu_fields = cpu_raw.splitlines()[0].split()[1:]
