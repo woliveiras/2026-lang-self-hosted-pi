@@ -518,6 +518,37 @@ def _http_get_ok(host: str, port: int, path: str, timeout_s: float = 1.0) -> boo
         return False
 
 
+def _kill_port_holder(port: int) -> None:
+    """Kill any process listening on the given port (orphan cleanup).
+
+    After a Ctrl+C or crash, a server from a previous run may still hold the
+    port.  If we don't kill it, the new server dies on bind, but the readiness
+    check passes (answered by the orphan), and we read /proc/<dead-pid>/statm
+    which returns all zeros.
+    """
+    if not IS_LINUX:
+        return
+    try:
+        out = subprocess.check_output(
+            ["ss", "-tlnp", "sport", "=", f":{port}"],
+            text=True, stderr=subprocess.DEVNULL,
+        )
+        for line in out.splitlines():
+            # e.g.  users:(("server",pid=12345,fd=6))
+            m = re.search(r"pid=(\d+)", line)
+            if m:
+                orphan_pid = int(m.group(1))
+                print(f"  [cleanup] killing orphan pid={orphan_pid} on port {port}", flush=True)
+                try:
+                    os.kill(orphan_pid, signal.SIGKILL)
+                    os.waitpid(orphan_pid, os.WNOHANG)
+                except (ProcessLookupError, PermissionError, ChildProcessError):
+                    pass
+                time.sleep(0.3)
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        pass
+
+
 def start_server(
     config: dict, language: str, port: int
 ) -> tuple["subprocess.Popen[bytes]", float, Path]:
@@ -526,6 +557,9 @@ def start_server(
     Returns (process, startup_seconds, stderr_log_path).
     Exits non-zero if server not ready within READINESS_TIMEOUT_S. (RF11)
     """
+    # Kill any orphan still holding the port from a previous interrupted run.
+    _kill_port_holder(port)
+
     env = {**os.environ, **config.get("env", {})}
     cwd = config.get("cwd")
 
