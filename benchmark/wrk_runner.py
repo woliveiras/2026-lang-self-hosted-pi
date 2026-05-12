@@ -34,11 +34,15 @@ RESULT_FILE = "/tmp/bench_wrk_result.txt"
 POLL_INTERVAL_S = 1.0
 
 
+SSH_TIMEOUT = 30
+SSH_RETRIES = 3
+
+
 def ssh_read_file(pi_host: str, path: str) -> str | None:
     """Read a file on the Pi via SSH. Returns content or None if not found."""
     result = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", pi_host, f"cat {path} 2>/dev/null"],
-        capture_output=True, text=True, timeout=10,
+        capture_output=True, text=True, timeout=SSH_TIMEOUT,
     )
     if result.returncode != 0:
         return None
@@ -46,18 +50,23 @@ def ssh_read_file(pi_host: str, path: str) -> str | None:
 
 
 def ssh_write_file(pi_host: str, path: str, content: str) -> bool:
-    """Write content to a file on the Pi via SSH (atomic).
+    """Write content to a file on the Pi via SSH (atomic, with retries).
 
     Writes to a temp file first, then renames to the target path.
-    This prevents the reader from seeing a partially-written (or empty)
-    file due to shell redirection creating the file before cat writes.
+    Retries on timeout/transient SSH failures.
     """
     tmp = path + ".tmp"
-    result = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", pi_host, f"cat > {tmp} && mv {tmp} {path}"],
-        input=content, capture_output=True, text=True, timeout=10,
-    )
-    return result.returncode == 0
+    for attempt in range(1, SSH_RETRIES + 1):
+        try:
+            result = subprocess.run(
+                ["ssh", "-o", "BatchMode=yes", pi_host, f"cat > {tmp} && mv {tmp} {path}"],
+                input=content, capture_output=True, text=True, timeout=SSH_TIMEOUT,
+            )
+            return result.returncode == 0
+        except subprocess.TimeoutExpired:
+            print(f"  [ssh] write attempt {attempt}/{SSH_RETRIES} timed out, retrying...",
+                  flush=True)
+    return False
 
 
 def run_wrk(
@@ -172,7 +181,8 @@ def main() -> None:
 
             # Send result to Pi
             if not ssh_write_file(args.pi, RESULT_FILE, output):
-                print("[ERROR] Failed to write result to Pi!", file=sys.stderr, flush=True)
+                print("[ERROR] Failed to write result to Pi after retries!",
+                      file=sys.stderr, flush=True)
 
             print(flush=True)
 
