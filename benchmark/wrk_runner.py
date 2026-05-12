@@ -84,6 +84,7 @@ def run_wrk(
         f"-t{threads}",
         f"-c{connections}",
         f"-d{duration}",
+        "-T30s",
         "-L",
         "-s", lua_script,
         url,

@@ -45,7 +45,7 @@ wrk Lua payload script for `POST /items`).
 | RF2 | Harness re-seeds the database (`setup_db.py`) before each measured run |
 | RF3 | Server order within each repetition is randomized via a deterministic seeded shuffle (`--seed`, default 42) to prevent position bias while remaining reproducible |
 | RF4 | Harness waits for a thermal cooldown between runs: CPU idle until core temp ≤ baseline + 5°C (bounded by a 5 min safety timeout) |
-| RF5 | `wrk` is called with `-t4 -c50 -d30s -L` and the Lua script `benchmark/wrk_post.lua` |
+| RF5 | `wrk` is called with `-t4 -c50 -d30s -T30s -L` and the Lua script `benchmark/wrk_post.lua` |
 | RF6 | RAM peak is measured as the maximum RSS from `/proc/<pid>/status` polled every 100 ms during the wrk window; RAM idle is sampled once after a 2 s settle window post-readiness, before traffic |
 | RF7 | CPU usage is measured as the average across the wrk window via `/proc/<pid>/stat` |
 | RF8 | Startup time is measured as wall-clock time from process launch to first successful `GET /` (or `GET /items`) response |
