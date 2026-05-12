@@ -1,0 +1,6 @@
+language,binary_size_bytes,binary_size_kb,binary_size_mb
+go,9175202,8960.2,8.75
+rust,3427944,3347.6,3.27
+python,218,0.2,0.0
+nodejs,1971,1.9,0.0
+dotnet,32307624,31550.4,30.81
