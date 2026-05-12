@@ -657,6 +657,11 @@ _WRK_THREADS = 4
 _WRK_CONNECTIONS = 50
 _WRK_DURATION = "30s"
 
+# Remote wrk configuration (set via --remote-wrk)
+_REMOTE_WRK_HOST: str | None = None      # SSH host for remote wrk (e.g. "mac")
+_REMOTE_WRK_TARGET_IP: str | None = None  # Pi IP reachable from remote (e.g. "192.168.1.158")
+_REMOTE_WRK_LUA_PATH: str | None = None   # Path to wrk_post.lua on the remote host
+
 
 class WrkError(RuntimeError):
     """Raised when wrk fails or its output cannot be parsed.
@@ -722,7 +727,18 @@ def _parse_wrk_output(output: str) -> dict:
 
 
 def run_wrk(port: int) -> dict:
-    """Run wrk and return parsed metrics. Raises WrkError on failure."""
+    """Run wrk and return parsed metrics. Raises WrkError on failure.
+
+    If --remote-wrk is configured, wrk runs on the remote host via SSH.
+    Otherwise, wrk runs co-located on the Pi.
+    """
+    if _REMOTE_WRK_HOST is not None:
+        return _run_wrk_remote(port)
+    return _run_wrk_local(port)
+
+
+def _run_wrk_local(port: int) -> dict:
+    """Run wrk co-located on the Pi."""
     url = f"http://127.0.0.1:{port}/items"
     cmd = [
         "wrk",
@@ -742,6 +758,35 @@ def run_wrk(port: int) -> dict:
     if out.returncode != 0:
         raise WrkError(
             f"wrk exited with code {out.returncode}: {out.stderr.strip()[:200]}"
+        )
+    return _parse_wrk_output(out.stdout)
+
+
+def _run_wrk_remote(port: int) -> dict:
+    """Run wrk on a remote host via SSH.
+
+    The remote host must have wrk installed and the Lua script available
+    at the path specified by --remote-wrk-lua-path.
+    """
+    assert _REMOTE_WRK_HOST is not None
+    assert _REMOTE_WRK_TARGET_IP is not None
+    assert _REMOTE_WRK_LUA_PATH is not None
+
+    url = f"http://{_REMOTE_WRK_TARGET_IP}:{port}/items"
+    wrk_cmd = (
+        f"wrk -t{_WRK_THREADS} -c{_WRK_CONNECTIONS} -d{_WRK_DURATION} -L "
+        f"-s {_REMOTE_WRK_LUA_PATH} {url}"
+    )
+    ssh_cmd = ["ssh", "-o", "BatchMode=yes", _REMOTE_WRK_HOST, wrk_cmd]
+    try:
+        out = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise WrkError("remote wrk timed out (SSH)") from exc
+    except FileNotFoundError as exc:
+        raise WrkError("ssh not found") from exc
+    if out.returncode != 0:
+        raise WrkError(
+            f"remote wrk failed (SSH exit {out.returncode}): {out.stderr.strip()[:200]}"
         )
     return _parse_wrk_output(out.stdout)
 
@@ -966,10 +1011,13 @@ def run_all(args: argparse.Namespace) -> None:
         "pi_model": get_pi_model(),
         "kernel_version": get_kernel_version(),
     }
+    wrk_mode = "remote" if _REMOTE_WRK_HOST else "local"
     print(f"[info] System: governor={system_info['cpu_governor']} "
           f"swap={system_info['swap_mb']}MB "
           f"model={system_info['pi_model']!r} "
           f"kernel={system_info['kernel_version']}", flush=True)
+    print(f"[info] wrk: mode={wrk_mode} threads={_WRK_THREADS} "
+          f"connections={_WRK_CONNECTIONS} duration={_WRK_DURATION}", flush=True)
 
     baseline_temp = get_temperature_c()
     print(f"[info] Baseline temperature: {baseline_temp:.1f}°C", flush=True)
@@ -1033,9 +1081,39 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=42,
                         help="RNG seed for the measured-run shuffle (default: 42). "
                              "Fixed for reproducibility of the replication package.")
+    parser.add_argument("--connections", type=int, default=50,
+                        help="Number of concurrent wrk connections (default: 50). "
+                             "Reduce to eliminate HTTP errors in slower runtimes.")
+    parser.add_argument("--remote-wrk", metavar="SSH_HOST",
+                        help="Run wrk on a remote machine via SSH instead of locally. "
+                             "Value is the SSH host (e.g. 'mac' or 'user@192.168.1.100'). "
+                             "Requires --remote-wrk-target-ip and --remote-wrk-lua-path.")
+    parser.add_argument("--remote-wrk-target-ip", metavar="PI_IP",
+                        help="IP of this Pi reachable from the remote wrk host "
+                             "(e.g. '192.168.1.158'). Required with --remote-wrk.")
+    parser.add_argument("--remote-wrk-lua-path", metavar="PATH",
+                        default="wrk_post.lua",
+                        help="Path to wrk_post.lua on the remote host "
+                             "(default: 'wrk_post.lua' in remote CWD).")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
+
+    # Apply --connections override
+    _WRK_CONNECTIONS = args.connections
+
+    # Configure remote wrk if requested
+    if args.remote_wrk:
+        if not args.remote_wrk_target_ip:
+            print("[ERROR] --remote-wrk requires --remote-wrk-target-ip", file=sys.stderr)
+            sys.exit(1)
+        _REMOTE_WRK_HOST = args.remote_wrk
+        _REMOTE_WRK_TARGET_IP = args.remote_wrk_target_ip
+        _REMOTE_WRK_LUA_PATH = args.remote_wrk_lua_path
+        print(f"[info] Remote wrk: SSH to {_REMOTE_WRK_HOST}, "
+              f"target http://{_REMOTE_WRK_TARGET_IP}:{{port}}, "
+              f"lua={_REMOTE_WRK_LUA_PATH}", flush=True)
+
     run_all(args)
