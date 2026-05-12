@@ -657,10 +657,13 @@ _WRK_THREADS = 4
 _WRK_CONNECTIONS = 50
 _WRK_DURATION = "30s"
 
-# Remote wrk configuration (set via --remote-wrk)
-_REMOTE_WRK_HOST: str | None = None      # SSH host for remote wrk (e.g. "mac")
-_REMOTE_WRK_TARGET_IP: str | None = None  # Pi IP reachable from remote (e.g. "192.168.1.158")
-_REMOTE_WRK_LUA_PATH: str | None = None   # Path to wrk_post.lua on the remote host
+# Remote wrk configuration (set via --remote-wrk wait)
+_REMOTE_WRK_MODE: str | None = None       # "wait" = file-based coordination
+# Signal files used for Pi <-> Mac coordination (--remote-wrk wait)
+_WRK_REQUEST_FILE = Path("/tmp/bench_wrk_request.json")
+_WRK_RESULT_FILE = Path("/tmp/bench_wrk_result.txt")
+_WRK_WAIT_POLL_S = 0.5
+_WRK_WAIT_TIMEOUT_S = 180  # 3 min max wait for wrk result
 
 
 class WrkError(RuntimeError):
@@ -729,11 +732,12 @@ def _parse_wrk_output(output: str) -> dict:
 def run_wrk(port: int) -> dict:
     """Run wrk and return parsed metrics. Raises WrkError on failure.
 
-    If --remote-wrk is configured, wrk runs on the remote host via SSH.
+    If --remote-wrk wait is configured, writes a request file and waits
+    for the Mac-side wrk_runner.py to deliver results.
     Otherwise, wrk runs co-located on the Pi.
     """
-    if _REMOTE_WRK_HOST is not None:
-        return _run_wrk_remote(port)
+    if _REMOTE_WRK_MODE == "wait":
+        return _run_wrk_wait(port)
     return _run_wrk_local(port)
 
 
@@ -762,33 +766,46 @@ def _run_wrk_local(port: int) -> dict:
     return _parse_wrk_output(out.stdout)
 
 
-def _run_wrk_remote(port: int) -> dict:
-    """Run wrk on a remote host via SSH.
+def _run_wrk_wait(port: int) -> dict:
+    """Wait for external wrk_runner.py (on the Mac) to deliver results.
 
-    The remote host must have wrk installed and the Lua script available
-    at the path specified by --remote-wrk-lua-path.
+    Protocol:
+    1. Pi writes /tmp/bench_wrk_request.json with port and wrk params.
+    2. Mac-side wrk_runner.py polls for this file via SSH, runs wrk, and
+       writes wrk stdout to /tmp/bench_wrk_result.txt on the Pi.
+    3. Pi reads the result, deletes both files, and parses the output.
     """
-    assert _REMOTE_WRK_HOST is not None
-    assert _REMOTE_WRK_TARGET_IP is not None
-    assert _REMOTE_WRK_LUA_PATH is not None
+    import json as _json
 
-    url = f"http://{_REMOTE_WRK_TARGET_IP}:{port}/items"
-    wrk_cmd = (
-        f"wrk -t{_WRK_THREADS} -c{_WRK_CONNECTIONS} -d{_WRK_DURATION} -L "
-        f"-s {_REMOTE_WRK_LUA_PATH} {url}"
+    # Clean up any stale files
+    _WRK_RESULT_FILE.unlink(missing_ok=True)
+
+    # Write request
+    request = {
+        "port": port,
+        "threads": _WRK_THREADS,
+        "connections": _WRK_CONNECTIONS,
+        "duration": _WRK_DURATION,
+    }
+    _WRK_REQUEST_FILE.write_text(_json.dumps(request))
+
+    # Wait for result
+    deadline = time.monotonic() + _WRK_WAIT_TIMEOUT_S
+    while time.monotonic() < deadline:
+        if _WRK_RESULT_FILE.exists():
+            output = _WRK_RESULT_FILE.read_text()
+            _WRK_REQUEST_FILE.unlink(missing_ok=True)
+            _WRK_RESULT_FILE.unlink(missing_ok=True)
+            if output.startswith("ERROR:"):
+                raise WrkError(f"remote wrk failed: {output}")
+            return _parse_wrk_output(output)
+        time.sleep(_WRK_WAIT_POLL_S)
+
+    _WRK_REQUEST_FILE.unlink(missing_ok=True)
+    raise WrkError(
+        f"Timed out waiting for wrk result after {_WRK_WAIT_TIMEOUT_S}s. "
+        "Is wrk_runner.py running on the Mac?"
     )
-    ssh_cmd = ["ssh", "-o", "BatchMode=yes", _REMOTE_WRK_HOST, wrk_cmd]
-    try:
-        out = subprocess.run(ssh_cmd, capture_output=True, text=True, timeout=120)
-    except subprocess.TimeoutExpired as exc:
-        raise WrkError("remote wrk timed out (SSH)") from exc
-    except FileNotFoundError as exc:
-        raise WrkError("ssh not found") from exc
-    if out.returncode != 0:
-        raise WrkError(
-            f"remote wrk failed (SSH exit {out.returncode}): {out.stderr.strip()[:200]}"
-        )
-    return _parse_wrk_output(out.stdout)
 
 # ---------------------------------------------------------------------------
 # Binary size (RF9)
@@ -1011,7 +1028,7 @@ def run_all(args: argparse.Namespace) -> None:
         "pi_model": get_pi_model(),
         "kernel_version": get_kernel_version(),
     }
-    wrk_mode = "remote" if _REMOTE_WRK_HOST else "local"
+    wrk_mode = _REMOTE_WRK_MODE or "local"
     print(f"[info] System: governor={system_info['cpu_governor']} "
           f"swap={system_info['swap_mb']}MB "
           f"model={system_info['pi_model']!r} "
@@ -1084,17 +1101,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--connections", type=int, default=50,
                         help="Number of concurrent wrk connections (default: 50). "
                              "Reduce to eliminate HTTP errors in slower runtimes.")
-    parser.add_argument("--remote-wrk", metavar="SSH_HOST",
-                        help="Run wrk on a remote machine via SSH instead of locally. "
-                             "Value is the SSH host (e.g. 'mac' or 'user@192.168.1.100'). "
-                             "Requires --remote-wrk-target-ip and --remote-wrk-lua-path.")
-    parser.add_argument("--remote-wrk-target-ip", metavar="PI_IP",
-                        help="IP of this Pi reachable from the remote wrk host "
-                             "(e.g. '192.168.1.158'). Required with --remote-wrk.")
-    parser.add_argument("--remote-wrk-lua-path", metavar="PATH",
-                        default="wrk_post.lua",
-                        help="Path to wrk_post.lua on the remote host "
-                             "(default: 'wrk_post.lua' in remote CWD).")
+    parser.add_argument("--remote-wrk", choices=["wait"],
+                        help="Offload wrk to a remote machine. "
+                             "'wait': Pi writes /tmp/bench_wrk_request.json and waits "
+                             "for wrk_runner.py (on the Mac) to deliver results via SSH. "
+                             "Requires wrk_runner.py running on the Mac.")
     return parser.parse_args()
 
 
@@ -1106,14 +1117,8 @@ if __name__ == "__main__":
 
     # Configure remote wrk if requested
     if args.remote_wrk:
-        if not args.remote_wrk_target_ip:
-            print("[ERROR] --remote-wrk requires --remote-wrk-target-ip", file=sys.stderr)
-            sys.exit(1)
-        _REMOTE_WRK_HOST = args.remote_wrk
-        _REMOTE_WRK_TARGET_IP = args.remote_wrk_target_ip
-        _REMOTE_WRK_LUA_PATH = args.remote_wrk_lua_path
-        print(f"[info] Remote wrk: SSH to {_REMOTE_WRK_HOST}, "
-              f"target http://{_REMOTE_WRK_TARGET_IP}:{{port}}, "
-              f"lua={_REMOTE_WRK_LUA_PATH}", flush=True)
+        _REMOTE_WRK_MODE = args.remote_wrk
+        print(f"[info] Remote wrk mode: {_REMOTE_WRK_MODE} "
+              f"(request={_WRK_REQUEST_FILE}, result={_WRK_RESULT_FILE})", flush=True)
 
     run_all(args)

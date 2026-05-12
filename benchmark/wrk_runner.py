@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""
+wrk_runner.py — Load-generator companion for benchmark.py --remote-wrk wait.
+
+Runs on a separate machine from the Pi. Polls the Pi via SSH for a wrk
+request file, runs wrk against the Pi's IP, and sends the output back.
+
+Usage:
+    python3 benchmark/wrk_runner.py --pi <ssh-host> --pi-ip <pi-ip> --lua-script wrk_post.lua
+
+Protocol:
+    1. benchmark.py (on Pi) writes /tmp/bench_wrk_request.json when ready.
+    2. This script polls for that file via SSH.
+    3. When found, reads the request (port, threads, connections, duration).
+    4. Runs wrk against http://<pi-ip>:<port>/items.
+    5. Writes wrk stdout to /tmp/bench_wrk_result.txt on the Pi via SSH.
+    6. Loops back to step 2.
+
+Requirements:
+    - wrk installed on this machine.
+    - SSH access to the Pi without password prompts (key-based auth).
+    - wrk_post.lua available locally.
+"""
+
+import argparse
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+REQUEST_FILE = "/tmp/bench_wrk_request.json"
+RESULT_FILE = "/tmp/bench_wrk_result.txt"
+POLL_INTERVAL_S = 1.0
+
+
+def ssh_read_file(pi_host: str, path: str) -> str | None:
+    """Read a file on the Pi via SSH. Returns content or None if not found."""
+    result = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", pi_host, f"cat {path} 2>/dev/null"],
+        capture_output=True, text=True, timeout=10,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def ssh_write_file(pi_host: str, path: str, content: str) -> bool:
+    """Write content to a file on the Pi via SSH."""
+    result = subprocess.run(
+        ["ssh", "-o", "BatchMode=yes", pi_host, f"cat > {path}"],
+        input=content, capture_output=True, text=True, timeout=10,
+    )
+    return result.returncode == 0
+
+
+def run_wrk(
+    pi_ip: str,
+    port: int,
+    threads: int,
+    connections: int,
+    duration: str,
+    lua_script: str,
+) -> tuple[bool, str]:
+    """Run wrk. Returns (success, stdout_or_error)."""
+    url = f"http://{pi_ip}:{port}/items"
+    cmd = [
+        "wrk",
+        f"-t{threads}",
+        f"-c{connections}",
+        f"-d{duration}",
+        "-L",
+        "-s", lua_script,
+        url,
+    ]
+    print(f"  [wrk] {' '.join(cmd)}", flush=True)
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return False, "ERROR: wrk timed out after 120s"
+    except FileNotFoundError:
+        return False, "ERROR: wrk not found — install wrk before running this script"
+
+    if out.returncode != 0:
+        return False, f"ERROR: wrk exited {out.returncode}: {out.stderr.strip()[:200]}"
+
+    return True, out.stdout
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Load-generator companion for benchmark.py --remote-wrk wait",
+    )
+    parser.add_argument("--pi", required=True,
+                        help="SSH host for the Pi (e.g. 'pi' or 'user@192.168.1.171')")
+    parser.add_argument("--pi-ip", required=True,
+                        help="Pi IP reachable from this machine (e.g. '192.168.1.158')")
+    parser.add_argument("--lua-script", required=True,
+                        help="Local path to wrk_post.lua on this machine")
+    args = parser.parse_args()
+
+    lua_path = Path(args.lua_script).expanduser()
+    if not lua_path.exists():
+        print(f"[ERROR] Lua script not found: {lua_path}", file=sys.stderr)
+        sys.exit(1)
+
+    # Verify SSH connectivity
+    print(f"[info] Verifying SSH to {args.pi}...", flush=True)
+    try:
+        check = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", args.pi, "echo ok"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if check.returncode != 0 or "ok" not in check.stdout:
+            print(f"[ERROR] SSH to {args.pi} failed: {check.stderr.strip()}", file=sys.stderr)
+            sys.exit(1)
+    except (subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        print(f"[ERROR] SSH check failed: {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(f"[info] SSH OK. Polling for requests on {args.pi}:{REQUEST_FILE}", flush=True)
+    print(f"[info] wrk target: http://{args.pi_ip}:<port>/items", flush=True)
+    print(f"[info] Lua script: {lua_path}", flush=True)
+    print("[info] Waiting for benchmark.py to create request...\n", flush=True)
+
+    run_count = 0
+    try:
+        while True:
+            content = ssh_read_file(args.pi, REQUEST_FILE)
+            if content is None:
+                time.sleep(POLL_INTERVAL_S)
+                continue
+
+            try:
+                request = json.loads(content)
+            except json.JSONDecodeError:
+                print(f"[WARN] Invalid JSON in request file, skipping", flush=True)
+                time.sleep(POLL_INTERVAL_S)
+                continue
+
+            run_count += 1
+            port = request["port"]
+            threads = request.get("threads", 4)
+            connections = request.get("connections", 50)
+            duration = request.get("duration", "30s")
+
+            print(f"[run {run_count}] port={port} threads={threads} "
+                  f"connections={connections} duration={duration}", flush=True)
+
+            success, output = run_wrk(
+                pi_ip=args.pi_ip,
+                port=port,
+                threads=threads,
+                connections=connections,
+                duration=duration,
+                lua_script=str(lua_path),
+            )
+
+            if success:
+                # Extract key metric for quick feedback
+                import re
+                m = re.search(r"Requests/sec:\s+([\d.]+)", output)
+                rps = m.group(1) if m else "?"
+                print(f"  [wrk] done — {rps} req/s", flush=True)
+            else:
+                print(f"  [wrk] FAILED: {output}", flush=True)
+
+            # Send result to Pi
+            if not ssh_write_file(args.pi, RESULT_FILE, output):
+                print("[ERROR] Failed to write result to Pi!", file=sys.stderr, flush=True)
+
+            print(flush=True)
+
+    except KeyboardInterrupt:
+        print(f"\n[done] {run_count} wrk runs completed.", flush=True)
+
+
+if __name__ == "__main__":
+    main()
