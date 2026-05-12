@@ -2,10 +2,10 @@ lang_a,lang_b,cohens_d,magnitude
 go,rust,0.2579,small
 go,python,10.9309,large
 go,nodejs,1.1833,large
-go,dotnet,0.2383,small
+go,dotnet,0.5809,medium
 rust,python,11.0561,large
 rust,nodejs,1.2947,large
-rust,dotnet,0.4631,small
+rust,dotnet,0.8251,large
 python,nodejs,6.8304,large
-python,dotnet,10.4325,large
-nodejs,dotnet,1.0349,large
+python,dotnet,10.498,large
+nodejs,dotnet,0.9079,large
