@@ -68,10 +68,12 @@ LANGUAGE_COLORS = {
 METRICS: dict[str, str] = {
     "rps":               "Requests/sec (RPS)",
     "ram_peak_mb":       "Peak RAM (MB)",
+    "ram_idle_mb":       "Idle RAM (MB)",
     "startup_s":         "Startup time (s)",
     "rps_per_mb":        "RPS per MB RAM",
     "p50_ms":            "Latency p50 (ms)",
     "p99_ms":            "Latency p99 (ms)",
+    "avg_power_w":       "Average power (W)",
     "energy_per_req_mj": "Energy per request (mJ)",
 }
 
@@ -162,11 +164,15 @@ def kruskal_wallis_tests(df: pd.DataFrame) -> pd.DataFrame:
         if len(groups) < 2:
             continue
         h, p = stats.kruskal(*groups)
+        k = len(groups)
+        N = sum(len(g) for g in groups)
+        epsilon_sq = (float(h) - k + 1) / (N - k) if N > k else float("nan")
         records.append({
             "metric":      col,
             "H":           round(float(h), 4),
             "p_value":     round(float(p), 6),
             "significant": p < 0.05,
+            "epsilon_sq":  round(epsilon_sq, 4),
         })
     return pd.DataFrame(records)
 
@@ -460,14 +466,33 @@ def main() -> None:
         )
 
     # ------------------------------------------------------------------
+    # Binary size summary (constant per language — no statistical tests)
+    # ------------------------------------------------------------------
+    if "binary_size_bytes" in df.columns:
+        _separator("Binary / Deployment Size per Language (RQ3)")
+        binary = (
+            df.groupby("language")["binary_size_bytes"]
+            .first()
+            .reindex([l for l in LANGUAGES if l in df["language"].unique()])
+            .reset_index()
+        )
+        binary["binary_size_kb"] = (binary["binary_size_bytes"] / 1024).round(1)
+        binary["binary_size_mb"] = (binary["binary_size_bytes"] / (1024 * 1024)).round(2)
+        _print_df(binary)
+        binary.to_csv(output_dir / "binary_size_summary.csv", index=False)
+
+    # ------------------------------------------------------------------
     # Plots
     # ------------------------------------------------------------------
     _separator("Generating plots")
     plot_scatter_rps_vs_ram(df, output_dir)
 
-    for metric in ["rps", "ram_peak_mb", "startup_s", "rps_per_mb", "p99_ms"]:
+    for metric in ["rps", "ram_peak_mb", "ram_idle_mb", "startup_s", "rps_per_mb", "p99_ms"]:
         if metric in df.columns:
             plot_bar(df, metric, output_dir)
+
+    if "avg_power_w" in df.columns and (df["avg_power_w"] > 0).any():
+        plot_bar(df, "avg_power_w", output_dir)
 
     if "energy_per_req_mj" in df.columns and (df["energy_per_req_mj"] > 0).any():
         plot_bar(df, "energy_per_req_mj", output_dir)
