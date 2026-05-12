@@ -8,9 +8,12 @@ var port   = Environment.GetEnvironmentVariable("PORT")    ?? "8080";
 var dbPath = Environment.GetEnvironmentVariable("DB_PATH") ?? "../../data/benchmark.db";
 
 // ── Database setup ─────────────────────────────────────────────────────────
-
-var db = OpenDb(dbPath);
-SetupPragmas(db);
+// Run schema init once at startup with a dedicated connection, then close it.
+// Each request opens its own connection — SqliteConnection is not thread-safe.
+{
+    using var initConn = OpenDb(dbPath);
+    SetupPragmas(initConn);
+}
 
 // ── App setup ──────────────────────────────────────────────────────────────
 
@@ -19,19 +22,15 @@ var builder = WebApplication.CreateSlimBuilder(args);
 // allowing the env var to take precedence for deployment flexibility.
 if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("ASPNETCORE_URLS")))
     builder.WebHost.UseUrls($"http://0.0.0.0:{port}");
-builder.Services.ConfigureHttpJsonOptions(o =>
-{
-    o.SerializerOptions.TypeInfoResolverChain.Insert(0, AppJsonContext.Default);
-});
-builder.Services.AddSingleton(db);
 
 var app = builder.Build();
 
 // ── Routes ─────────────────────────────────────────────────────────────────
 
 // GET /items
-app.MapGet("/items", (SqliteConnection conn) =>
+app.MapGet("/items", () =>
 {
+    using var conn = OpenDb(dbPath);
     var items = new List<Item>();
     using var cmd = conn.CreateCommand();
     cmd.CommandText = "SELECT id, name, created_at FROM items ORDER BY id ASC";
@@ -42,8 +41,9 @@ app.MapGet("/items", (SqliteConnection conn) =>
 });
 
 // GET /items/{id}
-app.MapGet("/items/{id:long}", (long id, SqliteConnection conn) =>
+app.MapGet("/items/{id:long}", (long id) =>
 {
+    using var conn = OpenDb(dbPath);
     using var cmd = conn.CreateCommand();
     cmd.CommandText = "SELECT id, name, created_at FROM items WHERE id = $id";
     cmd.Parameters.AddWithValue("$id", id);
@@ -55,7 +55,7 @@ app.MapGet("/items/{id:long}", (long id, SqliteConnection conn) =>
 });
 
 // POST /items
-app.MapPost("/items", async (HttpRequest request, SqliteConnection conn) =>
+app.MapPost("/items", async (HttpRequest request) =>
 {
     CreateItemRequest? body;
     try { body = await request.ReadFromJsonAsync(AppJsonContext.Default.CreateItemRequest); }
@@ -66,6 +66,7 @@ app.MapPost("/items", async (HttpRequest request, SqliteConnection conn) =>
         return Results.Json(new ErrorBody("name is required"), AppJsonContext.Default.ErrorBody, statusCode: 400);
 
     var createdAt = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ssZ");
+    using var conn = OpenDb(dbPath);
     using var cmd = conn.CreateCommand();
     cmd.CommandText = "INSERT INTO items (name, created_at) VALUES ($name, $ca); SELECT last_insert_rowid()";
     cmd.Parameters.AddWithValue("$name", name);
@@ -75,8 +76,9 @@ app.MapPost("/items", async (HttpRequest request, SqliteConnection conn) =>
 });
 
 // DELETE /items/{id}
-app.MapDelete("/items/{id:long}", (long id, SqliteConnection conn) =>
+app.MapDelete("/items/{id:long}", (long id) =>
 {
+    using var conn = OpenDb(dbPath);
     using var cmd = conn.CreateCommand();
     cmd.CommandText = "DELETE FROM items WHERE id = $id";
     cmd.Parameters.AddWithValue("$id", id);
