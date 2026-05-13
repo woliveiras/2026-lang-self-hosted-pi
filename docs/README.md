@@ -222,10 +222,10 @@ The full protocol is in
 ### wrk parameters
 
 ```bash
-wrk -t4 -c50 -d30s -T30s -L --script benchmark/wrk_post.lua http://localhost:8080/items
+wrk -t4 -c30 -d30s -T30s -L --script benchmark/wrk_post.lua http://localhost:8080/items
 ```
 
-- 4 threads, 50 concurrent connections, 30 seconds per run
+- 4 threads, 30 concurrent connections, 30 seconds per run
 - `-T30s`: socket timeout (prevents false timeouts on tail latencies)
 - `-L`: latency histogram (percentiles p50, p75, p90, p99)
 - Lua script: `POST /items` with body `{"name":"bench-item"}`
