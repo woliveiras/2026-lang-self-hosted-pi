@@ -85,6 +85,35 @@ app.MapDelete("/items/{id:long}", (long id) =>
     return Results.NoContent();
 });
 
+// PUT /items/{id}
+app.MapPut("/items/{id:long}", async (long id, HttpRequest request) =>
+{
+    CreateItemRequest? body;
+    try { body = await request.ReadFromJsonAsync(AppJsonContext.Default.CreateItemRequest); }
+    catch { body = null; }
+
+    var name = body?.Name?.Trim();
+    if (string.IsNullOrEmpty(name))
+        return Results.Json(new ErrorBody("name is required"), AppJsonContext.Default.ErrorBody, statusCode: 400);
+
+    using var conn = OpenDb(dbPath);
+    using var upd = conn.CreateCommand();
+    upd.CommandText = "UPDATE items SET name = $name WHERE id = $id";
+    upd.Parameters.AddWithValue("$name", name);
+    upd.Parameters.AddWithValue("$id", id);
+    var rows = upd.ExecuteNonQuery();
+    if (rows == 0)
+        return Results.Json(new ErrorBody("not found"), AppJsonContext.Default.ErrorBody, statusCode: 404);
+
+    using var sel = conn.CreateCommand();
+    sel.CommandText = "SELECT id, name, created_at FROM items WHERE id = $id";
+    sel.Parameters.AddWithValue("$id", id);
+    using var reader = sel.ExecuteReader();
+    reader.Read();
+    return Results.Json(new Item(reader.GetInt64(0), reader.GetString(1), reader.GetString(2)),
+        AppJsonContext.Default.Item);
+});
+
 app.Run();
 
 // ── Helpers ────────────────────────────────────────────────────────────────

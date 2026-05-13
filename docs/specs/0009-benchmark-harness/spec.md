@@ -41,11 +41,11 @@ wrk Lua payload script for `POST /items`).
 
 | ID | Requirement |
 |---|---|
-| RF1 | Harness runs each server N=30 times with 3 warmup runs discarded (configurable via `--runs` and `--warmup` flags) |
+| RF1 | Harness runs each server N=30 times per endpoint with 3 warmup runs discarded (configurable via `--runs`, `--warmup`, and `--endpoints` flags) |
 | RF2 | Harness re-seeds the database (`setup_db.py`) before each measured run |
 | RF3 | Server order within each repetition is randomized via a deterministic seeded shuffle (`--seed`, default 42) to prevent position bias while remaining reproducible |
 | RF4 | Harness waits for a thermal cooldown between runs: CPU idle until core temp ≤ baseline + 5°C (bounded by a 5 min safety timeout) |
-| RF5 | `wrk` is called with `-t4 -c30 -d30s -T30s -L` and the Lua script `benchmark/wrk_post.lua` |
+| RF5 | `wrk` is called with `-t4 -c30 -d30s -T30s -L` and one of the endpoint-specific Lua scripts: `wrk_post.lua`, `wrk_get_list.lua`, `wrk_get_one.lua`, `wrk_put.lua`, `wrk_delete.lua` |
 | RF6 | RAM peak is measured as the maximum RSS from `/proc/<pid>/status` polled every 100 ms during the wrk window; RAM idle is sampled once after a 2 s settle window post-readiness, before traffic |
 | RF7 | CPU usage is measured as the average across the wrk window via `/proc/<pid>/stat` |
 | RF8 | Startup time is measured as wall-clock time from process launch to first successful `GET /` (or `GET /items`) response |
@@ -56,10 +56,10 @@ wrk Lua payload script for `POST /items`).
 
 ## Contracts
 
-### CSV schema (23 columns)
+### CSV schema (24 columns)
 
 ```
-run_id, language, run_number, is_warmup,
+run_id, language, endpoint, run_number, is_warmup,
 rps, p50_ms, p75_ms, p90_ms, p99_ms, errors,
 ram_idle_mb, ram_peak_mb, cpu_avg_pct,
 startup_s, binary_size_bytes,
@@ -73,6 +73,7 @@ timestamp_utc
 |---|---|---|
 | `run_id` | UUID | Unique ID per run |
 | `language` | string | `go`, `rust`, `python`, `nodejs`, `dotnet` |
+| `endpoint` | string | `post`, `get_list`, `get_one`, `put`, `delete` |
 | `run_number` | int | 1-based; warmup runs are ≤ `--warmup` |
 | `is_warmup` | bool | `true` for warmup runs |
 | `rps` | float | Requests per second from wrk |
@@ -94,13 +95,17 @@ timestamp_utc
 
 > Runs in which `wrk` fails (timeout, non-zero exit code, missing `Requests/sec` line) are **not** written to the CSV. Server stderr is captured to `$TMPDIR/bench-server-logs/<lang>-<ts>-<pid>.log` for post-hoc diagnosis.
 
-### wrk Lua script (`benchmark/wrk_post.lua`)
+### wrk Lua scripts
 
-```lua
-wrk.method = "POST"
-wrk.headers["Content-Type"] = "application/json"
-wrk.body = '{"name":"bench-item"}'
-```
+Five endpoint-specific Lua scripts are provided:
+
+| Script | Method | URL | Body |
+|---|---|---|---|
+| `wrk_post.lua` | POST | `/items` | `{"name":"bench-item"}` |
+| `wrk_get_list.lua` | GET | `/items` | none |
+| `wrk_get_one.lua` | GET | `/items/:id` | none (cycles IDs 1–1000) |
+| `wrk_put.lua` | PUT | `/items/:id` | `{"name":"bench-updated"}` (cycles IDs 1–1000) |
+| `wrk_delete.lua` | DELETE | `/items/:id` | none (cycles IDs 1–1000; 404s expected after ~1000 deletes) |
 
 ### CLI interface
 
@@ -108,11 +113,12 @@ wrk.body = '{"name":"bench-item"}'
 python3 benchmark/benchmark.py [OPTIONS]
 
 Options:
-  --runs INT       Number of measured runs per server (default: 30)
+  --runs INT       Number of measured runs per server per endpoint (default: 30)
   --warmup INT     Number of warmup runs to discard (default: 3)
   --port INT       Port servers listen on (default: 8080)
   --output PATH    Output CSV path (default: data/benchmarks.csv)
   --languages LIST Comma-separated subset to run (default: all five)
+  --endpoints LIST Comma-separated endpoints to benchmark (default: all five)
 ```
 
 ### Server binary paths

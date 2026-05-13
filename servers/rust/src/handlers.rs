@@ -139,3 +139,38 @@ pub async fn delete_item(
         Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "delete failed").into_response(),
     }
 }
+
+// PUT /items/:id
+pub async fn update_item(
+    State(pool): State<SqlitePool>,
+    Path(id): Path<i64>,
+    Json(body): Json<CreateItemBody>,
+) -> impl IntoResponse {
+    let name = match body.name.filter(|n| !n.trim().is_empty()) {
+        Some(n) => n,
+        None => return error_response(StatusCode::BAD_REQUEST, "name is required").into_response(),
+    };
+
+    let result = sqlx::query("UPDATE items SET name = ? WHERE id = ?")
+        .bind(&name)
+        .bind(id)
+        .execute(&pool)
+        .await;
+
+    match result {
+        Ok(r) if r.rows_affected() > 0 => {
+            let item: Option<Item> =
+                sqlx::query_as("SELECT id, name, created_at FROM items WHERE id = ?")
+                    .bind(id)
+                    .fetch_optional(&pool)
+                    .await
+                    .unwrap_or(None);
+            match item {
+                Some(item) => (StatusCode::OK, Json(serde_json::to_value(item).unwrap())).into_response(),
+                None => error_response(StatusCode::INTERNAL_SERVER_ERROR, "query failed").into_response(),
+            }
+        }
+        Ok(_) => error_response(StatusCode::NOT_FOUND, "not found").into_response(),
+        Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "update failed").into_response(),
+    }
+}

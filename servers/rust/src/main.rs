@@ -16,7 +16,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/items", get(handlers::list_items).post(handlers::create_item))
-        .route("/items/{id}", get(handlers::get_item).delete(handlers::delete_item))
+        .route("/items/{id}", get(handlers::get_item).put(handlers::update_item).delete(handlers::delete_item))
         .with_state(pool);
 
     eprintln!("listening on {}", addr);

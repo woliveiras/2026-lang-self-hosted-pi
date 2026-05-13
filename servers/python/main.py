@@ -86,6 +86,23 @@ def delete_item(item_id: int):
     return Response(status_code=204)
 
 
+@app.put("/items/{item_id}")
+def update_item(item_id: int, body: CreateItemRequest):
+    name = (body.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="name is required")
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE items SET name = ? WHERE id = ?", (name, item_id)
+        )
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="not found")
+        row = conn.execute(
+            "SELECT id, name, created_at FROM items WHERE id = ?", (item_id,)
+        ).fetchone()
+    return dict(row)
+
+
 # Override HTTPException handler to return {"error": "..."} instead of {"detail": "..."}
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):

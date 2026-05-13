@@ -52,6 +52,18 @@ DATA_DIR = REPO_ROOT / "data"
 SETUP_DB_SCRIPT = BENCHMARK_DIR / "setup_db.py"
 WRK_LUA_SCRIPT = BENCHMARK_DIR / "wrk_post.lua"
 
+# Endpoint-specific wrk Lua scripts and URL paths.
+# Each entry: (lua_script_path, url_path_suffix)
+# The url_path_suffix is appended to http://host:port.
+ENDPOINT_CONFIGS: dict[str, tuple[Path, str]] = {
+    "post":     (BENCHMARK_DIR / "wrk_post.lua",     "/items"),
+    "get_list": (BENCHMARK_DIR / "wrk_get_list.lua",  "/items"),
+    "get_one":  (BENCHMARK_DIR / "wrk_get_one.lua",   "/items"),  # Lua script cycles IDs
+    "put":      (BENCHMARK_DIR / "wrk_put.lua",       "/items"),  # Lua script cycles IDs
+    "delete":   (BENCHMARK_DIR / "wrk_delete.lua",    "/items"),  # Lua script cycles IDs
+}
+ALL_ENDPOINTS = list(ENDPOINT_CONFIGS.keys())
+
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
@@ -77,9 +89,9 @@ PMIC_SAMPLE_INTERVAL_S = 1.0   # sample every 1s during wrk window
 # Rails that represent input/monitoring (not consumption); excluded from sum.
 PMIC_EXCLUDED_RAIL_PREFIXES = ("EXT5V", "BATT")
 
-# CSV column order (23 columns) — 20 spec columns + ram_idle_mb + avg_power_w + energy_per_req_mj
+# CSV column order (24 columns) — 20 spec columns + endpoint + ram_idle_mb + avg_power_w + energy_per_req_mj
 CSV_FIELDNAMES = [
-    "run_id", "language", "run_number", "is_warmup",
+    "run_id", "language", "endpoint", "run_number", "is_warmup",
     "rps", "p50_ms", "p75_ms", "p90_ms", "p99_ms", "errors",
     "ram_idle_mb", "ram_peak_mb", "cpu_avg_pct",
     "startup_s", "binary_size_bytes",
@@ -820,7 +832,7 @@ def _parse_wrk_output(output: str) -> dict:
     return result
 
 
-def run_wrk(port: int) -> dict:
+def run_wrk(port: int, endpoint: str = "post") -> dict:
     """Run wrk and return parsed metrics. Raises WrkError on failure.
 
     If --remote-wrk wait is configured, writes a request file and waits
@@ -828,13 +840,14 @@ def run_wrk(port: int) -> dict:
     Otherwise, wrk runs co-located on the Pi.
     """
     if _REMOTE_WRK_MODE == "wait":
-        return _run_wrk_wait(port)
-    return _run_wrk_local(port)
+        return _run_wrk_wait(port, endpoint)
+    return _run_wrk_local(port, endpoint)
 
 
-def _run_wrk_local(port: int) -> dict:
+def _run_wrk_local(port: int, endpoint: str = "post") -> dict:
     """Run wrk co-located on the Pi."""
-    url = f"http://127.0.0.1:{port}/items"
+    lua_script, url_path = ENDPOINT_CONFIGS[endpoint]
+    url = f"http://127.0.0.1:{port}{url_path}"
     cmd = [
         "wrk",
         f"-t{_WRK_THREADS}",
@@ -842,7 +855,7 @@ def _run_wrk_local(port: int) -> dict:
         f"-d{_WRK_DURATION}",
         "-T30s",
         "-L",
-        "-s", str(WRK_LUA_SCRIPT),
+        "-s", str(lua_script),
         url,
     ]
     try:
@@ -858,7 +871,7 @@ def _run_wrk_local(port: int) -> dict:
     return _parse_wrk_output(out.stdout)
 
 
-def _run_wrk_wait(port: int) -> dict:
+def _run_wrk_wait(port: int, endpoint: str = "post") -> dict:
     """Wait for external wrk_runner.py (on the Mac) to deliver results.
 
     Protocol:
@@ -873,11 +886,15 @@ def _run_wrk_wait(port: int) -> dict:
     _WRK_RESULT_FILE.unlink(missing_ok=True)
 
     # Write request
+    lua_script, url_path = ENDPOINT_CONFIGS[endpoint]
     request = {
         "port": port,
         "threads": _WRK_THREADS,
         "connections": _WRK_CONNECTIONS,
         "duration": _WRK_DURATION,
+        "endpoint": endpoint,
+        "lua_script": lua_script.name,
+        "url_path": url_path,
     }
     tmp = _WRK_REQUEST_FILE.with_suffix(".tmp")
     tmp.write_text(_json.dumps(request))
@@ -970,6 +987,7 @@ def execute_run(
     port: int,
     output_csv: Path,
     system_info: dict,
+    endpoint: str = "post",
     power_reader: "PmicPowerReader | None" = None,
 ) -> None:
     """Execute one benchmark run and append result to CSV."""
@@ -977,14 +995,14 @@ def execute_run(
     timestamp_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     label = "warmup" if is_warmup else f"run {run_number}"
-    print(f"  [{language}] {label} — seeding DB...", flush=True)
+    print(f"  [{language}/{endpoint}] {label} — seeding DB...", flush=True)
     if not reseed_db():
         return
 
-    print(f"  [{language}] {label} - starting server...", flush=True)
+    print(f"  [{language}/{endpoint}] {label} - starting server...", flush=True)
     proc, startup_s, log_path = start_server(config, language, port)
     pid = proc.pid
-    print(f"  [{language}] {label} - ready in {startup_s:.3f}s (pid={pid})", flush=True)
+    print(f"  [{language}/{endpoint}] {label} - ready in {startup_s:.3f}s (pid={pid})", flush=True)
 
     binary_size_bytes = get_binary_size_bytes(config)
 
@@ -992,7 +1010,7 @@ def execute_run(
     # IDLE_SETTLE_S allows the runtime to finish lazy initialization (GC, JIT, etc.).
     time.sleep(IDLE_SETTLE_S)
     ram_idle_mb = read_rss_kb(pid) / 1024.0
-    print(f"  [{language}] {label} - idle RAM={ram_idle_mb:.1f}MB", flush=True)
+    print(f"  [{language}/{endpoint}] {label} - idle RAM={ram_idle_mb:.1f}MB", flush=True)
 
     # Start metrics poller and optional power sampler
     poller = _MetricsPoller(pid)
@@ -1004,16 +1022,16 @@ def execute_run(
         power_sampler.start()
 
     # Run wrk
-    print(f"  [{language}] {label} - running wrk...", flush=True)
+    print(f"  [{language}/{endpoint}] {label} - running wrk...", flush=True)
     try:
-        wrk = run_wrk(port)
+        wrk = run_wrk(port, endpoint)
     except WrkError as exc:
         poller.stop()
         if power_sampler is not None:
             power_sampler.stop()
         stop_server(proc)
         print(
-            f"  [{language}] {label} - FAILED: {exc}. "
+            f"  [{language}/{endpoint}] {label} - FAILED: {exc}. "
             f"Row skipped. Server log: {log_path}",
             file=sys.stderr, flush=True,
         )
@@ -1030,7 +1048,7 @@ def execute_run(
 
     _power_str = f" power={avg_power_w:.2f}W" if avg_power_w > 0 else ""
     print(
-        f"  [{language}] {label} - "
+        f"  [{language}/{endpoint}] {label} - "
         f"rps={wrk['rps']:.0f} p50={wrk['p50_ms']:.1f}ms p99={wrk['p99_ms']:.1f}ms "
         f"RAM={ram_peak_mb:.1f}MB CPU={cpu_avg_pct:.1f}%{_power_str}",
         flush=True,
@@ -1052,6 +1070,7 @@ def execute_run(
     row = {
         "run_id": run_id,
         "language": language,
+        "endpoint": endpoint,
         "run_number": run_number,
         "is_warmup": str(is_warmup).lower(),
         "rps": round(wrk["rps"], 2),
@@ -1079,29 +1098,31 @@ def execute_run(
 # ---------------------------------------------------------------------------
 
 def build_run_plan(
-    languages: list[str], runs: int, warmup: int, seed: int
-) -> list[tuple[str, int, bool]]:
+    languages: list[str], endpoints: list[str], runs: int, warmup: int, seed: int
+) -> list[tuple[str, str, int, bool]]:
     """
-    Returns list of (language, run_number, is_warmup).
+    Returns list of (language, endpoint, run_number, is_warmup).
     Warmup runs come first (run_number 1..warmup, is_warmup=True).
     Measured runs (run_number 1..runs, is_warmup=False) are randomized
-    across languages to reduce position bias (RF3).
+    across languages and endpoints to reduce position bias (RF3).
 
     The shuffle uses a deterministic seed for reproducibility of the
     replication package; the chosen seed is logged by run_all().
     """
-    plan: list[tuple[str, int, bool]] = []
+    plan: list[tuple[str, str, int, bool]] = []
 
-    # Warmup first for each language (not shuffled — consistent ordering)
+    # Warmup first for each language × endpoint (not shuffled — consistent ordering)
     for lang in languages:
-        for i in range(1, warmup + 1):
-            plan.append((lang, i, True))
+        for ep in endpoints:
+            for i in range(1, warmup + 1):
+                plan.append((lang, ep, i, True))
 
     # Measured runs shuffled with a seeded RNG
-    measured: list[tuple[str, int, bool]] = []
+    measured: list[tuple[str, str, int, bool]] = []
     for lang in languages:
-        for i in range(1, runs + 1):
-            measured.append((lang, i, False))
+        for ep in endpoints:
+            for i in range(1, runs + 1):
+                measured.append((lang, ep, i, False))
     rng = random.Random(seed)
     rng.shuffle(measured)
     plan.extend(measured)
@@ -1112,6 +1133,7 @@ def build_run_plan(
 def run_all(args: argparse.Namespace) -> None:
     output_csv = Path(args.output)
     languages: list[str] = [l.strip() for l in args.languages.split(",") if l.strip()]
+    endpoints: list[str] = [e.strip() for e in args.endpoints.split(",") if e.strip()]
     configs = _server_configs(args.port)
 
     # Validate all binaries exist before starting (AC5)
@@ -1134,14 +1156,16 @@ def run_all(args: argparse.Namespace) -> None:
           f"kernel={system_info['kernel_version']}", flush=True)
     print(f"[info] wrk: mode={wrk_mode} threads={_WRK_THREADS} "
           f"connections={_WRK_CONNECTIONS} duration={_WRK_DURATION}", flush=True)
+    print(f"[info] Endpoints: {', '.join(endpoints)}", flush=True)
 
     baseline_temp = get_temperature_c()
     print(f"[info] Baseline temperature: {baseline_temp:.1f}°C", flush=True)
     print(f"[info] Shuffle seed: {args.seed}", flush=True)
 
-    plan = build_run_plan(languages, args.runs, args.warmup, args.seed)
+    plan = build_run_plan(languages, endpoints, args.runs, args.warmup, args.seed)
     total = len(plan)
-    print(f"[info] Planned {total} runs ({args.warmup} warmup + {args.runs} measured per language × {len(languages)} languages)", flush=True)
+    print(f"[info] Planned {total} runs ({args.warmup} warmup + {args.runs} measured "
+          f"per language × {len(endpoints)} endpoints × {len(languages)} languages)", flush=True)
 
     # Instantiate PMIC power reader (enabled unless --no-power)
     power_reader: PmicPowerReader | None = None
@@ -1151,8 +1175,8 @@ def run_all(args: argparse.Namespace) -> None:
             power_reader = None
 
     try:
-        for i, (lang, run_number, is_warmup) in enumerate(plan, 1):
-            print(f"\n[{i}/{total}] {lang} run_number={run_number} warmup={is_warmup}", flush=True)
+        for i, (lang, endpoint, run_number, is_warmup) in enumerate(plan, 1):
+            print(f"\n[{i}/{total}] {lang}/{endpoint} run_number={run_number} warmup={is_warmup}", flush=True)
             execute_run(
                 language=lang,
                 config=configs[lang],
@@ -1161,6 +1185,7 @@ def run_all(args: argparse.Namespace) -> None:
                 port=args.port,
                 output_csv=output_csv,
                 system_info=system_info,
+                endpoint=endpoint,
                 power_reader=power_reader,
             )
             # Thermal cooldown between runs (RF4)
@@ -1198,6 +1223,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--languages",
                         default=",".join(ALL_LANGUAGES),
                         help=f"Comma-separated languages to run (default: {','.join(ALL_LANGUAGES)})")
+    parser.add_argument("--endpoints",
+                        default=",".join(ALL_ENDPOINTS),
+                        help=f"Comma-separated endpoints to benchmark (default: {','.join(ALL_ENDPOINTS)}). "
+                             f"Options: {', '.join(ALL_ENDPOINTS)}")
     parser.add_argument("--no-power", action="store_true",
                         help="Disable PMIC power sampling. "
                              "By default, power is sampled via `vcgencmd pmic_read_adc` "

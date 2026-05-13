@@ -137,3 +137,43 @@ func handleDeleteItem(db *sql.DB) http.HandlerFunc {
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
+
+// PUT /items/:id
+func handleUpdateItem(db *sql.DB) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := idFromPath(r.URL.Path)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "invalid id")
+			return
+		}
+		var body struct {
+			Name string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Name) == "" {
+			writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+
+		res, err := db.ExecContext(r.Context(),
+			"UPDATE items SET name = ? WHERE id = ?", body.Name, id)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "update failed")
+			return
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+
+		var it Item
+		err = db.QueryRowContext(r.Context(),
+			"SELECT id, name, created_at FROM items WHERE id = ?", id).
+			Scan(&it.ID, &it.Name, &it.CreatedAt)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "query failed")
+			return
+		}
+		writeJSON(w, http.StatusOK, it)
+	}
+}

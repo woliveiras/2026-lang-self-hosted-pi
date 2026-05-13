@@ -36,6 +36,8 @@ func main() {
 		switch r.Method {
 		case http.MethodGet:
 			handleGetItem(db)(w, r)
+		case http.MethodPut:
+			handleUpdateItem(db)(w, r)
 		case http.MethodDelete:
 			handleDeleteItem(db)(w, r)
 		default:

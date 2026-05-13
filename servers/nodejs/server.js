@@ -52,5 +52,16 @@ fastify.delete('/items/:id', async (req, reply) => {
   return reply.status(204).send()
 })
 
+// PUT /items/:id
+fastify.put('/items/:id', async (req, reply) => {
+  const name = (req.body?.name ?? '').trim()
+  if (!name) return reply.status(400).send({ error: 'name is required' })
+  const id = Number(req.params.id)
+  const result = db.prepare('UPDATE items SET name = ? WHERE id = ?').run(name, id)
+  if (result.changes === 0) return reply.status(404).send({ error: 'not found' })
+  const row = db.prepare('SELECT id, name, created_at FROM items WHERE id = ?').get(id)
+  return row
+})
+
 await fastify.listen({ port: PORT, host: '0.0.0.0' })
 console.log(`listening on 0.0.0.0:${PORT}`)

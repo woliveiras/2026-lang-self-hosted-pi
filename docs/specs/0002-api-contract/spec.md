@@ -30,13 +30,13 @@ error format, and runtime configuration — that all five servers must implement
 - How each language implements the logic internally
 - Authentication, rate limiting, or production hardening
 - Pagination or filtering of the item list
-- Any endpoint beyond the four defined below
+- Any endpoint beyond the five defined below
 
 ## Functional requirements
 
 | ID | Requirement |
 |---|---|
-| RF1 | Four endpoints: `GET /items`, `GET /items/:id`, `POST /items`, `DELETE /items/:id` |
+| RF1 | Five endpoints: `GET /items`, `GET /items/:id`, `POST /items`, `PUT /items/:id`, `DELETE /items/:id` |
 | RF2 | All responses (except 204) carry `Content-Type: application/json` |
 | RF3 | 404 and 400 errors return a JSON body `{"error": "<message>"}` |
 | RF4 | Server binds to `0.0.0.0` on the port from the `PORT` environment variable (default `8080`) |
@@ -132,6 +132,35 @@ Content-Type: application/json
 
 ---
 
+### `PUT /items/:id`
+
+**Request**
+```
+PUT /items/1 HTTP/1.1
+Content-Type: application/json
+
+{"name": "updated-name"}
+```
+
+**Response — 200 OK**
+```json
+{"id": 1, "name": "updated-name", "created_at": "2026-01-01T00:00:00Z"}
+```
+
+The `created_at` field is **not** modified by a PUT; it retains its original value.
+
+**Response — 400 Bad Request** (missing or blank `name`)
+```json
+{"error": "name is required"}
+```
+
+**Response — 404 Not Found**
+```json
+{"error": "not found"}
+```
+
+---
+
 ### `DELETE /items/:id`
 
 **Request**
@@ -165,11 +194,14 @@ These ACs apply to **every** server implementation (0004–0008):
 - [ ] AC4: `GET /items/9999` returns 404 with body `{"error":"not found"}`
 - [ ] AC5: `POST /items` with `{"name":"x"}` returns 201 and the created item (id + name + created_at)
 - [ ] AC6: `POST /items` with missing `name` returns 400 with body `{"error":"name is required"}`
-- [ ] AC7: `DELETE /items/1` returns 204 with no body
-- [ ] AC8: `DELETE /items/9999` returns 404 with body `{"error":"not found"}`
-- [ ] AC9: All non-204 responses include `Content-Type: application/json`
-- [ ] AC10: Server binds to the port specified by `PORT` env var
-- [ ] AC11: Server opens the database at the path specified by `DB_PATH` env var
+- [ ] AC7: `PUT /items/1` with `{"name":"x"}` returns 200 and the updated item (id + name + original created_at)
+- [ ] AC8: `PUT /items/9999` returns 404 with body `{"error":"not found"}`
+- [ ] AC9: `PUT /items/1` with missing `name` returns 400 with body `{"error":"name is required"}`
+- [ ] AC10: `DELETE /items/1` returns 204 with no body
+- [ ] AC11: `DELETE /items/9999` returns 404 with body `{"error":"not found"}`
+- [ ] AC12: All non-204 responses include `Content-Type: application/json`
+- [ ] AC13: Server binds to the port specified by `PORT` env var
+- [ ] AC14: Server opens the database at the path specified by `DB_PATH` env var
 
 ## Risks
 
