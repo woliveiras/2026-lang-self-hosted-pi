@@ -202,21 +202,25 @@ _PAGE_SIZE_KB = os.sysconf("SC_PAGE_SIZE") // 1024 if IS_LINUX else 0
 
 
 def _get_pgroup_pids(pid: int) -> list[int]:
-    """Return all PIDs in the process group rooted at *pid*.
+    """Return all PIDs in the process tree rooted at *pid* (recursive).
 
     Servers like granian spawn child worker processes that do the real work.
-    We need to aggregate RSS and CPU across the entire group.
+    We need to aggregate RSS and CPU across the entire tree.
     """
     pids = [pid]
-    try:
-        out = subprocess.check_output(
-            ["pgrep", "-P", str(pid)], text=True, stderr=subprocess.DEVNULL,
-        )
-        for line in out.strip().splitlines():
-            child = int(line.strip())
-            pids.append(child)
-    except (subprocess.CalledProcessError, ValueError, FileNotFoundError):
-        pass
+    frontier = [pid]
+    while frontier:
+        parent = frontier.pop()
+        try:
+            out = subprocess.check_output(
+                ["pgrep", "-P", str(parent)], text=True, stderr=subprocess.DEVNULL,
+            )
+            for line in out.strip().splitlines():
+                child = int(line.strip())
+                pids.append(child)
+                frontier.append(child)
+        except (subprocess.CalledProcessError, ValueError, FileNotFoundError):
+            pass
     return pids
 
 
@@ -247,10 +251,20 @@ def _read_ps_rss_kb(pid: int) -> int:
 
 
 def read_rss_kb(pid: int) -> int:
-    """Sum RSS across the process and all its direct children."""
+    """Sum RSS across the process and all its descendants."""
     if IS_LINUX:
         return sum(_read_proc_statm_rss_kb(p) for p in _get_pgroup_pids(pid))
-    return _read_ps_rss_kb(pid)
+    # macOS: aggregate parent + children via pgrep
+    total = _read_ps_rss_kb(pid)
+    try:
+        out = subprocess.check_output(
+            ["pgrep", "-P", str(pid)], text=True, stderr=subprocess.DEVNULL,
+        )
+        for line in out.strip().splitlines():
+            total += _read_ps_rss_kb(int(line.strip()))
+    except (subprocess.CalledProcessError, ValueError, FileNotFoundError):
+        pass
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -376,9 +390,11 @@ class _PowerSampler:
 
     @property
     def avg_watts(self) -> float:
-        if not self._samples:
-            return 0.0
-        return sum(self._samples) / len(self._samples)
+        if len(self._samples) <= 2:
+            return sum(self._samples) / len(self._samples) if self._samples else 0.0
+        # Discard first and last samples (pre-wrk idle and post-wrk idle)
+        trimmed = self._samples[1:-1]
+        return sum(trimmed) / len(trimmed)
 
 
 # CPU usage via /proc/<pid>/stat (Linux) or ps (macOS)
@@ -430,7 +446,7 @@ class _CpuSampler:
             if self._prev_proc is None:
                 self._prev_proc = (proc, total)
                 return None
-            d_proc = proc - self._prev_proc[0]
+            d_proc = max(0, proc - self._prev_proc[0])
             d_total = total - self._prev_proc[1]
             self._prev_proc = (proc, total)
             if d_total <= 0:
@@ -477,7 +493,7 @@ class _MetricsPoller:
             if cpu is not None:
                 # Keep all valid samples (including 0.0) to avoid upward bias.
                 self.cpu_samples.append(cpu)
-            time.sleep(RAM_POLL_INTERVAL_S)
+            self._stop.wait(RAM_POLL_INTERVAL_S)
 
     @property
     def ram_peak_mb(self) -> float:
@@ -623,6 +639,7 @@ def start_server(
             sys.exit(1)
         if _tcp_ready(host, port) and _http_get_ok(host, port, "/items"):
             startup_s = time.monotonic() - t_start
+            log_fh.close()
             return proc, startup_s, log_path
         time.sleep(READINESS_POLL_S)
 
@@ -688,6 +705,11 @@ def _wait_db_unlocked(timeout_s: float = 5.0) -> None:
                 con.close()
         except _sqlite3.OperationalError:
             time.sleep(0.1)
+    print(
+        f"  [warn] DB still locked after {timeout_s:.0f}s ({db_path}); "
+        "next reseed_db() may fail.",
+        file=sys.stderr, flush=True,
+    )
 
 # ---------------------------------------------------------------------------
 # Thermal cooldown (RF4)
@@ -778,13 +800,13 @@ def _parse_wrk_output(output: str) -> dict:
         val = float(m.group(2))
         unit = m.group(3)
         ms = val / 1000.0 if unit == "us" else val * 1000.0 if unit == "s" else val
-        if abs(pct - 50.0) < 0.5:
+        if abs(pct - 50.0) < 0.5 and result["p50_ms"] == 0.0:
             result["p50_ms"] = ms
-        elif abs(pct - 75.0) < 0.5:
+        elif abs(pct - 75.0) < 0.5 and result["p75_ms"] == 0.0:
             result["p75_ms"] = ms
-        elif abs(pct - 90.0) < 0.5:
+        elif abs(pct - 90.0) < 0.5 and result["p90_ms"] == 0.0:
             result["p90_ms"] = ms
-        elif abs(pct - 99.0) < 0.5:
+        elif abs(pct - 99.0) < 0.5 and result["p99_ms"] == 0.0:
             result["p99_ms"] = ms
 
     # Non-2xx or socket errors
@@ -857,7 +879,9 @@ def _run_wrk_wait(port: int) -> dict:
         "connections": _WRK_CONNECTIONS,
         "duration": _WRK_DURATION,
     }
-    _WRK_REQUEST_FILE.write_text(_json.dumps(request))
+    tmp = _WRK_REQUEST_FILE.with_suffix(".tmp")
+    tmp.write_text(_json.dumps(request))
+    os.rename(tmp, _WRK_REQUEST_FILE)
 
     # Wait for result
     deadline = time.monotonic() + _WRK_WAIT_TIMEOUT_S
@@ -1144,6 +1168,14 @@ def run_all(args: argparse.Namespace) -> None:
     finally:
         if power_reader is not None:
             power_reader.close()
+
+    # Signal wrk_runner that all runs are done (sentinel quit command).
+    if _REMOTE_WRK_MODE == "wait":
+        import json as _json
+        _WRK_RESULT_FILE.unlink(missing_ok=True)
+        tmp = _WRK_REQUEST_FILE.with_suffix(".tmp")
+        tmp.write_text(_json.dumps({"command": "quit"}))
+        os.rename(tmp, _WRK_REQUEST_FILE)
 
     print(f"\n[done] Results written to {output_csv}", flush=True)
 

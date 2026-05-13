@@ -86,6 +86,16 @@ def ssh_write_file(pi_host: str, path: str, content: str) -> bool:
     return False
 
 
+def _parse_duration_s(duration: str) -> int:
+    """Parse wrk duration string (e.g. '30s', '1m') to seconds."""
+    s = duration.strip().lower()
+    if s.endswith("m"):
+        return int(s[:-1]) * 60
+    if s.endswith("h"):
+        return int(s[:-1]) * 3600
+    return int(s.rstrip("s"))
+
+
 def run_wrk(
     pi_ip: str,
     port: int,
@@ -106,11 +116,12 @@ def run_wrk(
         "-s", lua_script,
         url,
     ]
+    wrk_timeout = _parse_duration_s(duration) + 60
     print(f"  [wrk] {' '.join(cmd)}", flush=True)
     try:
-        out = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=wrk_timeout)
     except subprocess.TimeoutExpired:
-        return False, "ERROR: wrk timed out after 120s"
+        return False, f"ERROR: wrk timed out after {wrk_timeout}s"
     except FileNotFoundError:
         return False, "ERROR: wrk not found — install wrk before running this script"
 
@@ -156,19 +167,37 @@ def main() -> None:
     print("[info] Waiting for benchmark.py to create request...\n", flush=True)
 
     run_count = 0
+    json_fail_count = 0
+    _MAX_JSON_FAILURES = 3
     try:
         while True:
             content = ssh_read_file(args.pi, REQUEST_FILE)
             if content is None:
+                json_fail_count = 0
                 time.sleep(POLL_INTERVAL_S)
                 continue
 
             try:
                 request = json.loads(content)
             except json.JSONDecodeError:
-                print(f"[WARN] Invalid JSON in request file, skipping", flush=True)
+                json_fail_count += 1
+                print(f"[WARN] Invalid JSON in request file "
+                      f"({json_fail_count}/{_MAX_JSON_FAILURES})", flush=True)
+                if json_fail_count >= _MAX_JSON_FAILURES:
+                    print("[ERROR] Persistent bad JSON — deleting request file",
+                          flush=True)
+                    ssh_delete_file(args.pi, REQUEST_FILE)
+                    json_fail_count = 0
                 time.sleep(POLL_INTERVAL_S)
                 continue
+            json_fail_count = 0
+
+            # Check for sentinel quit command from benchmark.py
+            if request.get("command") == "quit":
+                ssh_delete_file(args.pi, REQUEST_FILE)
+                print(f"\n[done] Received quit signal. "
+                      f"{run_count} wrk runs completed.", flush=True)
+                return
 
             run_count += 1
             port = request["port"]
