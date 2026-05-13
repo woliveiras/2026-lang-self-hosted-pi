@@ -139,13 +139,13 @@ def main() -> None:
                         help="SSH host for the Pi (e.g. 'pi' or 'user@192.168.1.171')")
     parser.add_argument("--pi-ip", required=True,
                         help="Pi IP reachable from this machine (e.g. '192.168.1.158')")
-    parser.add_argument("--lua-script", required=True,
-                        help="Local path to wrk_post.lua on this machine")
+    parser.add_argument("--lua-dir", required=True,
+                        help="Local directory containing wrk Lua scripts on this machine")
     args = parser.parse_args()
 
-    lua_path = Path(args.lua_script).expanduser()
-    if not lua_path.exists():
-        print(f"[ERROR] Lua script not found: {lua_path}", file=sys.stderr)
+    lua_dir = Path(args.lua_dir).expanduser()
+    if not lua_dir.is_dir():
+        print(f"[ERROR] Lua script directory not found: {lua_dir}", file=sys.stderr)
         sys.exit(1)
 
     # Verify SSH connectivity
@@ -163,7 +163,7 @@ def main() -> None:
         sys.exit(1)
     print(f"[info] SSH OK. Polling for requests on {args.pi}:{REQUEST_FILE}", flush=True)
     print(f"[info] wrk target: http://{args.pi_ip}:<port>/items", flush=True)
-    print(f"[info] Lua script: {lua_path}", flush=True)
+    print(f"[info] Lua script dir: {lua_dir}", flush=True)
     print("[info] Waiting for benchmark.py to create request...\n", flush=True)
 
     run_count = 0
@@ -204,13 +204,20 @@ def main() -> None:
             threads = request.get("threads", 4)
             connections = request.get("connections", 50)
             duration = request.get("duration", "30s")
+            endpoint = request.get("endpoint", "post")
+            lua_script_name = request.get("lua_script", "wrk_post.lua")
+
+            lua_path = lua_dir / lua_script_name
+            if not lua_path.exists():
+                print(f"[ERROR] Lua script not found: {lua_path}", file=sys.stderr, flush=True)
+                lua_path = lua_dir / "wrk_post.lua"  # fallback
 
             # Delete request file BEFORE running wrk to prevent
             # re-processing the same request on SSH write failure.
             ssh_delete_file(args.pi, REQUEST_FILE)
 
-            print(f"[run {run_count}] port={port} threads={threads} "
-                  f"connections={connections} duration={duration}", flush=True)
+            print(f"[run {run_count}] endpoint={endpoint} port={port} threads={threads} "
+                  f"connections={connections} duration={duration} lua={lua_script_name}", flush=True)
 
             success, output = run_wrk(
                 pi_ip=args.pi_ip,

@@ -1,9 +1,9 @@
 ---
 number: "0002"
 slug: api-contract
-status: Approved
+status: Implemented
 created: 2026-05-07
-updated: 2026-05-07
+updated: 2026-05-13
 owner: "@woliveiras"
 depends_on: []
 blocks: ["0003", "0004", "0005", "0006", "0007", "0008", "0009"]
