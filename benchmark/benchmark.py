@@ -818,6 +818,7 @@ def _run_wrk_local(port: int) -> dict:
         f"-t{_WRK_THREADS}",
         f"-c{_WRK_CONNECTIONS}",
         f"-d{_WRK_DURATION}",
+        "-T30s",
         "-L",
         "-s", str(WRK_LUA_SCRIPT),
         url,

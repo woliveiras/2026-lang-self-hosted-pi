@@ -24,6 +24,7 @@ Requirements:
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 import time
@@ -40,13 +41,29 @@ SSH_RETRIES = 3
 
 def ssh_read_file(pi_host: str, path: str) -> str | None:
     """Read a file on the Pi via SSH. Returns content or None if not found."""
-    result = subprocess.run(
-        ["ssh", "-o", "BatchMode=yes", pi_host, f"cat {path} 2>/dev/null"],
-        capture_output=True, text=True, timeout=SSH_TIMEOUT,
-    )
+    try:
+        result = subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", pi_host, f"cat {path} 2>/dev/null"],
+            capture_output=True, text=True, timeout=SSH_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"  [ssh] read timed out ({SSH_TIMEOUT}s), will retry next poll",
+              flush=True)
+        return None
     if result.returncode != 0:
         return None
     return result.stdout
+
+
+def ssh_delete_file(pi_host: str, path: str) -> None:
+    """Delete a file on the Pi via SSH. Best-effort, no error on failure."""
+    try:
+        subprocess.run(
+            ["ssh", "-o", "BatchMode=yes", pi_host, f"rm -f {path}"],
+            capture_output=True, text=True, timeout=SSH_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def ssh_write_file(pi_host: str, path: str, content: str) -> bool:
@@ -159,6 +176,10 @@ def main() -> None:
             connections = request.get("connections", 50)
             duration = request.get("duration", "30s")
 
+            # Delete request file BEFORE running wrk to prevent
+            # re-processing the same request on SSH write failure.
+            ssh_delete_file(args.pi, REQUEST_FILE)
+
             print(f"[run {run_count}] port={port} threads={threads} "
                   f"connections={connections} duration={duration}", flush=True)
 
@@ -172,8 +193,6 @@ def main() -> None:
             )
 
             if success:
-                # Extract key metric for quick feedback
-                import re
                 m = re.search(r"Requests/sec:\s+([\d.]+)", output)
                 rps = m.group(1) if m else "?"
                 print(f"  [wrk] done — {rps} req/s", flush=True)
