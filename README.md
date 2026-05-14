@@ -21,9 +21,14 @@ servers/
   nodejs/       Node.js server (Fastify + better-sqlite3)
   dotnet/       .NET 10 server (Minimal APIs + Kestrel, Native AOT)
 benchmark/
-  benchmark.py  Benchmark harness (orchestrates all servers, writes CSV)
-  setup_db.py   Creates and seeds the SQLite database (1000 rows)
-  wrk_post.lua  wrk Lua script for POST /items
+  benchmark.py    Benchmark harness (orchestrates all servers, writes CSV)
+  setup_db.py     Creates and seeds the SQLite database (1000 rows)
+  wrk_post.lua    wrk Lua script for POST /items
+  wrk_get_list.lua wrk Lua script for GET /items (list)
+  wrk_get_one.lua  wrk Lua script for GET /items/:id (single)
+  wrk_put.lua      wrk Lua script for PUT /items/:id (update)
+  wrk_delete.lua   wrk Lua script for DELETE /items/:id
+  wrk_runner.py   Remote load-generator companion (runs on Mac)
 analysis/
   analyze.py    Statistical analysis + plots (pandas, scipy, matplotlib)
 data/
@@ -60,15 +65,15 @@ make build-local
 # Seed the database
 make setup-db
 
-# Pilot: 2 runs, no warmup, go + nodejs only (fast)
-python3 benchmark/benchmark.py --runs 2 --warmup 0 --languages go,nodejs
+# Pilot: 2 runs, no warmup, go + nodejs only, POST only (fast)
+python3 benchmark/benchmark.py --runs 2 --warmup 0 --languages go,nodejs --endpoints post
 
 # Check the output
 cat data/benchmarks.csv
 ```
 
-Expected: CSV file with 2 rows per language, all columns populated. RPS and RAM
-values will differ from Pi results — that is expected.
+Expected: CSV file with 2 rows per language per endpoint, all columns populated.
+RPS and RAM values will differ from Pi results — that is expected.
 
 ---
 
@@ -88,7 +93,7 @@ values will differ from Pi results — that is expected.
 | USB-C cable | UGREEN UNO PD100W (20V/5A, 5A e-marked, USB 2.0 data, 0.5m) |
 | Power measurement | Onboard PMIC (DA9091) via `vcgencmd pmic_read_adc` |
 | OS | Raspberry Pi OS Lite 64-bit (Debian-based, headless) |
-| Load generator | `wrk` runs co-located on the Pi (same host as the server under test). This is a deliberate trade-off: it removes network jitter and cross-machine clock skew, but introduces CPU contention. The bias affects all five runtimes uniformly, so relative comparisons (the focus of this study) are preserved. Documented as a threat to validity in the paper. |
+| Load generator | `wrk` running on a separate Mac, coordinated with the Pi via SSH (`wrk_runner.py`). This avoids CPU contention between the server and load generator. The Mac sends requests over the local network; documented as a threat to validity in the paper. |
 
 1. Flash Raspberry Pi OS Lite 64-bit (headless) to the NVMe SSD.
 2. Boot, enable SSH, connect to local network.
@@ -188,7 +193,8 @@ make setup-db
 ### Pilot run (validate pipeline — 5 runs, 1 warmup)
 
 ```bash
-python3 benchmark/benchmark.py --runs 5 --warmup 1 --languages go
+# Single language, single endpoint (fast)
+python3 benchmark/benchmark.py --runs 5 --warmup 1 --languages go --endpoints post --remote-wrk wait
 cat data/benchmarks.csv
 ```
 
@@ -197,6 +203,9 @@ cat data/benchmarks.csv
 Power consumption is measured natively via the Pi 5's onboard PMIC (DA9091)
 using `vcgencmd pmic_read_adc`, the official Raspberry Pi diagnostic interface.
 No external instrument is required.
+
+The benchmark exercises 5 HTTP endpoints per language: POST, GET (list),
+GET (single), PUT, and DELETE. Each endpoint uses a dedicated wrk Lua script.
 
 > **Pre-flight:** delete any pre-existing `data/benchmarks.csv` from a previous
 > session before a fresh collection. The harness writes the header only when
@@ -208,16 +217,40 @@ No external instrument is required.
 > rm -rf /tmp/bench-server-logs   # clear stale server stderr logs
 > ```
 
+The benchmark uses a split-machine setup: the Pi runs the servers and
+orchestrator (`benchmark.py`), while a Mac runs the load generator
+(`wrk_runner.py`) to avoid CPU contention.
+
+**On the Mac** (load generator):
+
 ```bash
-python3 benchmark/benchmark.py --runs 30 --warmup 3
+python3 benchmark/wrk_runner.py \
+  --pi chinelo@pi.local \
+  --pi-ip pi.local \
+  --lua-dir benchmark/
 ```
+
+**On the Pi** (orchestrator):
+
+```bash
+python3 benchmark/benchmark.py --runs 30 --warmup 3 --remote-wrk wait
+```
+
+This runs **5 languages x 5 endpoints x 30 measured runs = 750 data points**
+(plus 75 warmup runs discarded).
 
 > **Recommended:** run inside a `tmux` session so the benchmark survives SSH disconnections.
 > ```bash
 > tmux new -s benchmark
-> python3 benchmark/benchmark.py --runs 30 --warmup 3
+> python3 benchmark/benchmark.py --runs 30 --warmup 3 --remote-wrk wait
 > # Ctrl+B, D to detach; tmux attach -t benchmark to resume
 > ```
+
+To benchmark a subset of endpoints:
+
+```bash
+python3 benchmark/benchmark.py --runs 30 --warmup 3 --endpoints post,get_list --remote-wrk wait
+```
 
 The harness samples the PMIC at 1 Hz during each `wrk` window and computes
 total SoC power as the sum of per-rail current × voltage products. Energy per
@@ -240,15 +273,15 @@ After the benchmark completes, copy the CSV to your development machine:
 
 ```bash
 # From macOS (replace IP/hostname as needed)
-scp pi@pi.local:/home/pi/2026-lang-self-hosted-pi/data/benchmarks.csv data/benchmarks.csv
+scp chinelo@pi.local:~/2026-lang-self-hosted-pi/data/benchmarks.csv data/benchmarks.csv
 ```
 
 Verify integrity:
 
 ```bash
-wc -l data/benchmarks.csv                            # expected: 166 (1 header + 5 langs × 33 runs)
-head -1 data/benchmarks.csv | tr ',' '\n' | wc -l    # expected: 23 columns
-awk -F, 'NR>1 && $4=="false" {print $2}' data/benchmarks.csv | sort | uniq -c  # expected: 30 per language
+wc -l data/benchmarks.csv                            # expected: 826 (1 header + 5 langs × 5 endpoints × 33 runs)
+head -1 data/benchmarks.csv | tr ',' '\n' | wc -l    # expected: 24 columns
+awk -F, 'NR>1 && $4=="false" {print $2}' data/benchmarks.csv | sort | uniq -c  # expected: 150 per language (30 runs × 5 endpoints)
 ```
 
 Optionally, retrieve server stderr logs (useful if any run was skipped):
