@@ -68,7 +68,7 @@ ALL_ENDPOINTS = list(ENDPOINT_CONFIGS.keys())
 # Constants
 # ---------------------------------------------------------------------------
 
-READINESS_TIMEOUT_S = 10       # RF11: fail if not ready within 10s
+READINESS_TIMEOUT_S = 30       # RF11: fail if not ready within timeout (30s for multi-worker servers on Pi)
 READINESS_POLL_S = 0.01        # 10 ms — fast cold-start measurement
 STOP_GRACE_S = 5               # SIGTERM grace period before SIGKILL
 RAM_POLL_INTERVAL_S = 0.1      # RF6: poll every 100 ms
