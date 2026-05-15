@@ -45,6 +45,9 @@ def _seed_once(db_path: Path, num_rows: int = 1000) -> None:
                 "INSERT INTO items (name, created_at) VALUES (?, ?)", rows
             )
         con.commit()
+        # Force WAL checkpoint so workers don't stall on large WAL file
+        if num_rows > 1000:
+            cur.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         con.close()
 
