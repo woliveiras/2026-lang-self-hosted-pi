@@ -202,7 +202,7 @@ def main() -> None:
             run_count += 1
             port = request["port"]
             threads = request.get("threads", 4)
-            connections = request.get("connections", 50)
+            connections = request.get("connections", 30)
             duration = request.get("duration", "30s")
             endpoint = request.get("endpoint", "post")
             lua_script_name = request.get("lua_script", "wrk_post.lua")
