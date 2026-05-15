@@ -83,6 +83,11 @@ CPU_GOVERNOR_PATH = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
 PI_MODEL_PATH = Path("/proc/device-tree/model")
 IS_LINUX = platform.system() == "Linux"
 
+# Number of seed rows for DELETE endpoint (enough to avoid 404 contamination).
+# At ~2000 req/s × 30s = ~60K requests, 100K rows ensures all deletes are real.
+DELETE_SEED_ROWS = 100_000
+DEFAULT_SEED_ROWS = 1000
+
 # Power sampling via Pi 5 onboard PMIC (vcgencmd pmic_read_adc).
 # Enabled by default on Linux; disable with --no-power for non-Pi environments.
 PMIC_SAMPLE_INTERVAL_S = 1.0   # sample every 1s during wrk window
@@ -102,6 +107,10 @@ CSV_FIELDNAMES = [
 ]
 
 ALL_LANGUAGES = ["go", "rust", "python", "nodejs", "dotnet"]
+
+# python-1w is an alias for single-worker Python (appendix reference).
+# It shares the same server code but uses --workers 1 instead of 4.
+ALL_LANGUAGES_WITH_VARIANTS = ALL_LANGUAGES + ["python-1w"]
 
 # ---------------------------------------------------------------------------
 # Server configurations
@@ -124,6 +133,19 @@ def _server_configs(port: int) -> dict:
             "binary": SERVERS_DIR / "rust" / "target" / "release" / "server",
         },
         "python": {
+            "cmd": [
+                str(venv_bin / "granian"),
+                "--interface", "asgi",
+                "main:app",
+                "--host", "0.0.0.0",
+                "--port", str(port),
+                "--workers", "4",
+            ],
+            "env": {"PORT": str(port), "DB_PATH": str(DATA_DIR / "benchmark.db")},
+            "cwd": str(SERVERS_DIR / "python"),
+            "binary": venv_bin / "granian",
+        },
+        "python-1w": {
             "cmd": [
                 str(venv_bin / "granian"),
                 "--interface", "asgi",
@@ -938,15 +960,19 @@ def get_binary_size_bytes(config: dict) -> int:
 # Database re-seed (RF2)
 # ---------------------------------------------------------------------------
 
-def reseed_db() -> bool:
+def reseed_db(endpoint: str = "post") -> bool:
     """Re-seed the benchmark DB. Returns True on success, False on failure.
 
     Non-fatal: a failure here (e.g. 'database is locked' that persists past
     all retries) skips the current run rather than killing the whole session.
     The skipped run produces no CSV row.
+
+    For DELETE endpoints, seeds 100K rows to ensure all requests within the
+    30s wrk window hit real rows (avoids 404 contamination).
     """
+    rows = DELETE_SEED_ROWS if endpoint == "delete" else DEFAULT_SEED_ROWS
     result = subprocess.run(
-        [sys.executable, str(SETUP_DB_SCRIPT)],
+        [sys.executable, str(SETUP_DB_SCRIPT), "--rows", str(rows)],
         capture_output=True, text=True,
     )
     if result.returncode != 0:
@@ -996,7 +1022,7 @@ def execute_run(
 
     label = "warmup" if is_warmup else f"run {run_number}"
     print(f"  [{language}/{endpoint}] {label} — seeding DB...", flush=True)
-    if not reseed_db():
+    if not reseed_db(endpoint=endpoint):
         return
 
     print(f"  [{language}/{endpoint}] {label} - starting server...", flush=True)
@@ -1136,6 +1162,13 @@ def run_all(args: argparse.Namespace) -> None:
     endpoints: list[str] = [e.strip() for e in args.endpoints.split(",") if e.strip()]
     configs = _server_configs(args.port)
 
+    # Validate requested languages exist in config
+    for lang in languages:
+        if lang not in configs:
+            print(f"[ERROR] Unknown language '{lang}'. "
+                  f"Available: {', '.join(configs.keys())}", file=sys.stderr)
+            sys.exit(1)
+
     # Validate all binaries exist before starting (AC5)
     for lang in languages:
         _check_binary(configs[lang], lang)
@@ -1222,7 +1255,8 @@ def parse_args() -> argparse.Namespace:
                         help="Output CSV path (default: data/benchmarks.csv)")
     parser.add_argument("--languages",
                         default=",".join(ALL_LANGUAGES),
-                        help=f"Comma-separated languages to run (default: {','.join(ALL_LANGUAGES)})")
+                        help=f"Comma-separated languages to run (default: {','.join(ALL_LANGUAGES)}). "
+                             f"Use 'python-1w' for single-worker Python (appendix reference).")
     parser.add_argument("--endpoints",
                         default=",".join(ALL_ENDPOINTS),
                         help=f"Comma-separated endpoints to benchmark (default: {','.join(ALL_ENDPOINTS)}). "

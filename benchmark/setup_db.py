@@ -19,7 +19,7 @@ import time
 from pathlib import Path
 
 
-def _seed_once(db_path: Path) -> None:
+def _seed_once(db_path: Path, num_rows: int = 1000) -> None:
     con = sqlite3.connect(db_path, timeout=10.0)
     try:
         cur = con.cursor()
@@ -33,26 +33,30 @@ def _seed_once(db_path: Path) -> None:
             );
         """)
 
-        rows = [
-            (f"item-{i:03d}", "2026-01-01T00:00:00Z")
-            for i in range(1, 1001)
-        ]
-        cur.executemany(
-            "INSERT INTO items (name, created_at) VALUES (?, ?)", rows
-        )
+        # Insert in batches of 1000 to avoid excessive memory for large seed pools
+        batch_size = 1000
+        for start in range(1, num_rows + 1, batch_size):
+            end = min(start + batch_size, num_rows + 1)
+            rows = [
+                (f"item-{i:06d}", "2026-01-01T00:00:00Z")
+                for i in range(start, end)
+            ]
+            cur.executemany(
+                "INSERT INTO items (name, created_at) VALUES (?, ?)", rows
+            )
         con.commit()
     finally:
         con.close()
 
 
-def setup(db_path: Path, max_retries: int = 5) -> None:
+def setup(db_path: Path, max_retries: int = 5, num_rows: int = 1000) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
     last_exc: Exception | None = None
     for attempt in range(1, max_retries + 1):
         try:
-            _seed_once(db_path)
-            print(f"Seeded 1000 rows into {db_path}")
+            _seed_once(db_path, num_rows=num_rows)
+            print(f"Seeded {num_rows} rows into {db_path}")
             return
         except sqlite3.OperationalError as exc:
             msg = str(exc).lower()
@@ -84,8 +88,15 @@ def main() -> None:
         default=5,
         help="Maximum retries on 'database is locked' (default: 5)",
     )
+    parser.add_argument(
+        "--rows",
+        type=int,
+        default=1000,
+        help="Number of rows to seed (default: 1000). "
+             "Use 100000 for DELETE benchmarks to avoid 404 contamination.",
+    )
     args = parser.parse_args()
-    setup(Path(args.db_path), max_retries=args.max_retries)
+    setup(Path(args.db_path), max_retries=args.max_retries, num_rows=args.rows)
 
 
 if __name__ == "__main__":
