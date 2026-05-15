@@ -56,12 +56,13 @@ except ImportError:
 
 LANGUAGES = ["go", "rust", "python", "nodejs", "dotnet"]
 
+# Okabe-Ito palette — colorblind-safe
 LANGUAGE_COLORS = {
-    "go":     "#00ADD8",
-    "rust":   "#CE422B",
-    "python": "#3572A5",
-    "nodejs": "#339933",
-    "dotnet": "#512BD4",
+    "go":     "#56B4E9",
+    "rust":   "#E69F00",
+    "python": "#0072B2",
+    "nodejs": "#009E73",
+    "dotnet": "#CC79A7",
 }
 
 # Metrics to analyse and their human-readable labels
@@ -313,21 +314,82 @@ def plot_scatter_rps_vs_ram(df: pd.DataFrame, output_dir: Path) -> None:
     print(f"  saved {path.name}")
 
 
-def plot_bar(df: pd.DataFrame, metric: str, output_dir: Path) -> None:
+def plot_box(df: pd.DataFrame, metric: str, output_dir: Path,
+             dunn_df: pd.DataFrame | None = None) -> None:
+    """Box plot with jittered strip overlay. Replaces bar charts."""
     langs = _present_languages(df)
-    means = [df[df["language"] == lang][metric].mean() for lang in langs]
-    sds   = [df[df["language"] == lang][metric].std(ddof=1) for lang in langs]
+    data = [df[df["language"] == lang][metric].dropna().values for lang in langs]
     colors = [LANGUAGE_COLORS.get(lang, "#888") for lang in langs]
 
     fig, ax = plt.subplots(figsize=(7, 5))
-    ax.bar(langs, means, yerr=sds, capsize=5, color=colors, alpha=0.85)
+
+    bp = ax.boxplot(
+        data, positions=range(len(langs)), widths=0.5, patch_artist=True,
+        showfliers=False, medianprops=dict(color="black", linewidth=1.5),
+    )
+    for patch, color in zip(bp["boxes"], colors):
+        patch.set_facecolor(color)
+        patch.set_alpha(0.6)
+
+    # Jittered strip overlay
+    rng = np.random.default_rng(42)
+    for i, (vals, color) in enumerate(zip(data, colors)):
+        jitter = rng.uniform(-0.15, 0.15, size=len(vals))
+        ax.scatter(
+            np.full_like(vals, i, dtype=float) + jitter, vals,
+            color=color, alpha=0.4, s=12, edgecolors="none",
+        )
+
+    # Significance markers — mark Python as outlier vs all others
+    if dunn_df is not None:
+        _add_significance_brackets(ax, langs, data, dunn_df)
+
+    ax.set_xticks(range(len(langs)))
+    ax.set_xticklabels(langs)
     ax.set_ylabel(METRICS.get(metric, metric))
-    ax.set_title(f"{METRICS.get(metric, metric)} by language (mean \u00b1 SD)")
+    ax.set_title(f"{METRICS.get(metric, metric)} by language")
     fig.tight_layout()
-    path = output_dir / f"bar_{metric}.png"
+    path = output_dir / f"box_{metric}.png"
     fig.savefig(path, dpi=150)
     plt.close(fig)
     print(f"  saved {path.name}")
+
+
+def _add_significance_brackets(
+    ax: plt.Axes,
+    langs: list[str],
+    data: list[np.ndarray],
+    dunn_df: pd.DataFrame,
+) -> None:
+    """Add significance brackets between Python and each other language."""
+    if "python" not in langs:
+        return
+    py_idx = langs.index("python")
+    y_max = max(np.max(d) for d in data if len(d) > 0)
+    y_step = y_max * 0.06
+    offset = 0
+    for i, lang in enumerate(langs):
+        if lang == "python":
+            continue
+        try:
+            p = dunn_df.loc[lang, "python"] if lang in dunn_df.index else dunn_df.loc["python", lang]
+        except KeyError:
+            continue
+        if p < 0.001:
+            marker = "***"
+        elif p < 0.01:
+            marker = "**"
+        elif p < 0.05:
+            marker = "*"
+        else:
+            continue  # only mark significant pairs
+        y = y_max + y_step * (1 + offset)
+        ax.plot([i, i, py_idx, py_idx], [y - y_step * 0.2, y, y, y - y_step * 0.2],
+                lw=0.8, color="0.3")
+        ax.text((i + py_idx) / 2, y, marker, ha="center", va="bottom",
+                fontsize=8, color="0.3")
+        offset += 1
+    ax.set_ylim(top=y_max + y_step * (offset + 2))
 
 
 # ---------------------------------------------------------------------------
@@ -426,6 +488,7 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Dunn post-hoc
     # ------------------------------------------------------------------
+    dunn: dict[str, pd.DataFrame] = {}
     if _HAS_POSTHOCS:
         dunn = dunn_tests(df)
         if dunn:
@@ -489,13 +552,16 @@ def main() -> None:
 
     for metric in ["rps", "ram_peak_mb", "ram_idle_mb", "startup_s", "rps_per_mb", "p99_ms"]:
         if metric in df.columns:
-            plot_bar(df, metric, output_dir)
+            dunn_metric = dunn.get(metric) if _HAS_POSTHOCS else None
+            plot_box(df, metric, output_dir, dunn_df=dunn_metric)
 
     if "avg_power_w" in df.columns and (df["avg_power_w"] > 0).any():
-        plot_bar(df, "avg_power_w", output_dir)
+        dunn_power = dunn.get("avg_power_w") if _HAS_POSTHOCS else None
+        plot_box(df, "avg_power_w", output_dir, dunn_df=dunn_power)
 
     if "energy_per_req_mj" in df.columns and (df["energy_per_req_mj"] > 0).any():
-        plot_bar(df, "energy_per_req_mj", output_dir)
+        dunn_energy = dunn.get("energy_per_req_mj") if _HAS_POSTHOCS else None
+        plot_box(df, "energy_per_req_mj", output_dir, dunn_df=dunn_energy)
 
     print(f"\nAll outputs written to {output_dir}/")
 
