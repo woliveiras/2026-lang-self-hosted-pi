@@ -282,6 +282,214 @@ def spearman_correlation(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# Per-endpoint analysis (endpoint-first refactor)
+# ---------------------------------------------------------------------------
+
+ENDPOINTS = ["get_list", "get_one", "post", "put", "delete"]
+
+# Workload mix weights — declared assumption for weighted aggregation
+WORKLOAD_MIXES: dict[str, dict[str, float]] = {
+    "read-heavy": {
+        "get_list": 0.30,
+        "get_one":  0.35,
+        "post":     0.15,
+        "put":      0.10,
+        "delete":   0.10,
+    },
+    "uniform": {
+        "get_list": 0.20,
+        "get_one":  0.20,
+        "post":     0.20,
+        "put":      0.20,
+        "delete":   0.20,
+    },
+    "write-heavy": {
+        "get_list": 0.10,
+        "get_one":  0.20,
+        "post":     0.30,
+        "put":      0.25,
+        "delete":   0.15,
+    },
+}
+
+# Endpoint-variant metrics (depend on which endpoint was tested)
+ENDPOINT_VARIANT_METRICS = [
+    "rps", "rps_per_mb", "p99_ms", "ram_peak_mb",
+    "energy_per_req_mj", "avg_power_w",
+]
+
+
+def per_endpoint_descriptive_stats(df: pd.DataFrame) -> pd.DataFrame:
+    """Descriptive statistics grouped by (language, endpoint)."""
+    records = []
+    for lang in LANGUAGES:
+        for ep in ENDPOINTS:
+            sub = df[(df["language"] == lang) & (df["endpoint"] == ep)]
+            if sub.empty:
+                continue
+            for col in ENDPOINT_VARIANT_METRICS:
+                if col not in sub.columns:
+                    continue
+                series = sub[col].dropna()
+                if series.empty:
+                    continue
+                n = len(series)
+                mean = series.mean()
+                sd = series.std(ddof=1) if n > 1 else 0.0
+                ci_half = stats.t.ppf(0.975, n - 1) * sd / np.sqrt(n) if n > 1 else 0.0
+                records.append({
+                    "language": lang,
+                    "endpoint": ep,
+                    "metric":   col,
+                    "n":        n,
+                    "mean":     round(mean, 4),
+                    "sd":       round(sd, 4),
+                    "ci_lo":    round(mean - ci_half, 4),
+                    "ci_hi":    round(mean + ci_half, 4),
+                    "median":   round(float(series.median()), 4),
+                    "iqr":      round(float(series.quantile(0.75) - series.quantile(0.25)), 4),
+                })
+    return pd.DataFrame(records)
+
+
+def per_endpoint_kruskal_wallis(df: pd.DataFrame) -> pd.DataFrame:
+    """Kruskal-Wallis test per endpoint per metric (N=30 per group, k=5)."""
+    records = []
+    for ep in ENDPOINTS:
+        ep_df = df[df["endpoint"] == ep]
+        for col in ENDPOINT_VARIANT_METRICS:
+            if col not in ep_df.columns:
+                continue
+            groups = [
+                ep_df[ep_df["language"] == lang][col].dropna().values
+                for lang in LANGUAGES
+            ]
+            groups = [g for g in groups if len(g) > 0]
+            if len(groups) < 2:
+                continue
+            h, p = stats.kruskal(*groups)
+            k = len(groups)
+            N = sum(len(g) for g in groups)
+            eta_sq = (float(h) - k + 1) / (N - k) if N > k else float("nan")
+            records.append({
+                "endpoint":    ep,
+                "metric":      col,
+                "H":           round(float(h), 4),
+                "p_value":     round(float(p), 6),
+                "significant": p < 0.05,
+                "eta_sq":      round(eta_sq, 4),
+            })
+    return pd.DataFrame(records)
+
+
+def per_endpoint_dunn(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Dunn post-hoc per endpoint per metric. Returns dict keyed by 'endpoint_metric'."""
+    if not _HAS_POSTHOCS:
+        return {}
+    results: dict[str, pd.DataFrame] = {}
+    for ep in ENDPOINTS:
+        ep_df = df[df["endpoint"] == ep]
+        for col in ENDPOINT_VARIANT_METRICS:
+            if col not in ep_df.columns:
+                continue
+            sub = ep_df[["language", col]].dropna()
+            if sub["language"].nunique() < 2:
+                continue
+            try:
+                result = sp.posthoc_dunn(
+                    sub, val_col=col, group_col="language", p_adjust="bonferroni"
+                )
+                results[f"{ep}_{col}"] = result
+            except Exception:
+                pass
+    return results
+
+
+def per_endpoint_cohens_d(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Pairwise Cohen's d per endpoint per metric. Returns dict keyed by 'endpoint_metric'."""
+    results: dict[str, pd.DataFrame] = {}
+    for ep in ENDPOINTS:
+        ep_df = df[df["endpoint"] == ep]
+        for col in ENDPOINT_VARIANT_METRICS:
+            if col not in ep_df.columns:
+                continue
+            records = []
+            for lang_a, lang_b in combinations(LANGUAGES, 2):
+                a = ep_df[ep_df["language"] == lang_a][col].dropna().values
+                b = ep_df[ep_df["language"] == lang_b][col].dropna().values
+                if len(a) == 0 or len(b) == 0:
+                    continue
+                d = _cohens_d(a, b)
+                records.append({
+                    "lang_a":    lang_a,
+                    "lang_b":    lang_b,
+                    "cohens_d":  round(d, 4),
+                    "magnitude": _effect_magnitude(d),
+                })
+            if records:
+                results[f"{ep}_{col}"] = pd.DataFrame(records)
+    return results
+
+
+def weighted_aggregate(df: pd.DataFrame) -> pd.DataFrame:
+    """Compute weighted mean per language using declared workload mixes.
+
+    For each (language, mix), the weighted mean is:
+        sum(weight_e * mean_e for e in endpoints)
+    where mean_e is the per-endpoint mean for that language.
+
+    Bootstrap 95% CI: resample 30 runs per endpoint 10000 times,
+    compute weighted mean each time, take 2.5th and 97.5th percentiles.
+    """
+    rng = np.random.default_rng(42)
+    n_boot = 10_000
+    records = []
+
+    for mix_name, weights in WORKLOAD_MIXES.items():
+        for lang in LANGUAGES:
+            for col in ENDPOINT_VARIANT_METRICS:
+                if col not in df.columns:
+                    continue
+                # Gather per-endpoint arrays
+                ep_data: dict[str, np.ndarray] = {}
+                for ep in ENDPOINTS:
+                    vals = df[(df["language"] == lang) & (df["endpoint"] == ep)][col].dropna().values
+                    if len(vals) == 0:
+                        break
+                    ep_data[ep] = vals
+                if len(ep_data) != len(ENDPOINTS):
+                    continue
+
+                # Point estimate: weighted mean of per-endpoint means
+                weighted_mean = sum(
+                    weights[ep] * float(np.mean(ep_data[ep]))
+                    for ep in ENDPOINTS
+                )
+
+                # Bootstrap CI
+                boot_means = np.empty(n_boot)
+                for b in range(n_boot):
+                    wm = 0.0
+                    for ep in ENDPOINTS:
+                        sample = rng.choice(ep_data[ep], size=len(ep_data[ep]), replace=True)
+                        wm += weights[ep] * float(np.mean(sample))
+                    boot_means[b] = wm
+                ci_lo = float(np.percentile(boot_means, 2.5))
+                ci_hi = float(np.percentile(boot_means, 97.5))
+
+                records.append({
+                    "mix":      mix_name,
+                    "language": lang,
+                    "metric":   col,
+                    "weighted_mean": round(weighted_mean, 4),
+                    "ci_lo":    round(ci_lo, 4),
+                    "ci_hi":    round(ci_hi, 4),
+                })
+
+    return pd.DataFrame(records)
+
+
+# ---------------------------------------------------------------------------
 # Plots
 # ---------------------------------------------------------------------------
 
@@ -543,6 +751,50 @@ def main() -> None:
         binary["binary_size_mb"] = (binary["binary_size_bytes"] / (1024 * 1024)).round(2)
         _print_df(binary)
         binary.to_csv(output_dir / "binary_size_summary.csv", index=False)
+
+    # ------------------------------------------------------------------
+    # Per-endpoint analysis (endpoint-first refactor)
+    # ------------------------------------------------------------------
+    _separator("Per-Endpoint Descriptive Statistics")
+    pe_desc = per_endpoint_descriptive_stats(df)
+    _print_df(pe_desc)
+    pe_desc.to_csv(output_dir / "per_endpoint_descriptive.csv", index=False)
+
+    _separator("Per-Endpoint Kruskal-Wallis Tests")
+    pe_kw = per_endpoint_kruskal_wallis(df)
+    _print_df(pe_kw)
+    pe_kw.to_csv(output_dir / "per_endpoint_kw.csv", index=False)
+
+    pe_dunn: dict[str, pd.DataFrame] = {}
+    if _HAS_POSTHOCS:
+        pe_dunn = per_endpoint_dunn(df)
+        if pe_dunn:
+            _separator("Per-Endpoint Dunn Post-hoc Tests")
+            for key, result_df in pe_dunn.items():
+                print(f"\n  {key}")
+                print(result_df.to_string())
+                result_df.to_csv(output_dir / f"per_endpoint_dunn_{key}.csv")
+
+    _separator("Per-Endpoint Cohen's d")
+    pe_cd = per_endpoint_cohens_d(df)
+    for key, result_df in pe_cd.items():
+        print(f"\n  {key}")
+        _print_df(result_df)
+        result_df.to_csv(output_dir / f"per_endpoint_cohens_d_{key}.csv", index=False)
+
+    _separator("Weighted Aggregate (3 workload mixes)")
+    wa = weighted_aggregate(df)
+    _print_df(wa)
+    wa.to_csv(output_dir / "weighted_aggregate.csv", index=False)
+
+    # Sensitivity analysis summary: pivot read-heavy vs uniform vs write-heavy
+    if not wa.empty:
+        _separator("Sensitivity Analysis — Weighted RPS by Mix")
+        sens = wa[wa["metric"] == "rps"].pivot_table(
+            index="language", columns="mix", values="weighted_mean"
+        ).reindex([l for l in LANGUAGES if l in wa["language"].unique()])
+        _print_df(sens.reset_index())
+        sens.reset_index().to_csv(output_dir / "sensitivity_analysis.csv", index=False)
 
     # ------------------------------------------------------------------
     # Plots
