@@ -415,6 +415,62 @@ def per_endpoint_dunn(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
     return results
 
 
+def _holm_bonferroni(pvals: np.ndarray) -> np.ndarray:
+    """Apply Holm-Bonferroni step-down correction. Returns adjusted p-values."""
+    m = len(pvals)
+    if m == 0:
+        return pvals
+    order = np.argsort(pvals)
+    sorted_p = pvals[order]
+    adjusted = np.empty(m)
+    cummax = 0.0
+    for i in range(m):
+        adj = sorted_p[i] * (m - i)
+        adj = min(adj, 1.0)
+        cummax = max(cummax, adj)
+        adjusted[i] = cummax
+    result = np.empty(m)
+    result[order] = adjusted
+    return result
+
+
+def family_wide_holm(df: pd.DataFrame) -> pd.DataFrame:
+    """Collect all per-endpoint Dunn raw p-values, apply Holm-Bonferroni across
+    the full family of tests, and return a DataFrame with corrected p-values."""
+    if not _HAS_POSTHOCS:
+        return pd.DataFrame()
+    records = []
+    for ep in ENDPOINTS:
+        ep_df = df[df["endpoint"] == ep]
+        for col in ENDPOINT_VARIANT_METRICS:
+            if col not in ep_df.columns:
+                continue
+            sub = ep_df[["language", col]].dropna()
+            if sub["language"].nunique() < 2:
+                continue
+            try:
+                raw = sp.posthoc_dunn(
+                    sub, val_col=col, group_col="language", p_adjust=None
+                )
+                for lang_a, lang_b in combinations(LANGUAGES, 2):
+                    if lang_a in raw.index and lang_b in raw.columns:
+                        records.append({
+                            "endpoint": ep,
+                            "metric": col,
+                            "pair": f"{lang_a} vs {lang_b}",
+                            "p_raw": raw.loc[lang_a, lang_b],
+                        })
+            except Exception:
+                pass
+    if not records:
+        return pd.DataFrame()
+    result = pd.DataFrame(records)
+    result["p_holm"] = _holm_bonferroni(result["p_raw"].values)
+    result["sig_holm"] = result["p_holm"] < 0.05
+    result = result.sort_values("p_raw").reset_index(drop=True)
+    return result
+
+
 def per_endpoint_cohens_d(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
     """Pairwise Cohen's d per endpoint per metric. Returns dict keyed by 'endpoint_metric'."""
     results: dict[str, pd.DataFrame] = {}
@@ -533,7 +589,7 @@ def plot_scatter_rps_vs_ram(df: pd.DataFrame, output_dir: Path) -> None:
             s=40,
         )
     ax.set_xlabel("Peak RAM (MB)")
-    ax.set_ylabel("Requests/sec")
+    ax.set_ylabel("Requests/sec (RPS)")
     ax.set_title("Throughput vs Peak RAM — efficiency frontier (RQ1 + RQ2)")
     ax.legend()
     fig.tight_layout()
@@ -795,6 +851,25 @@ def main() -> None:
                 print(f"\n  {key}")
                 print(result_df.to_string())
                 result_df.to_csv(output_dir / f"per_endpoint_dunn_{key}.csv")
+
+        # Family-wide Holm-Bonferroni correction
+        holm_df = family_wide_holm(df)
+        if not holm_df.empty:
+            _separator("Family-Wide Holm-Bonferroni Correction")
+            total = len(holm_df)
+            sig = holm_df["sig_holm"].sum()
+            print(f"  Total pairwise tests: {total}")
+            print(f"  Significant after Holm: {sig} ({100*sig/total:.1f}%)")
+            print(f"  Lost vs per-metric Bonferroni: {(holm_df['p_raw'] < 0.05).sum() - sig}")
+            print()
+            # Show borderline cases (raw < 0.05 but Holm non-significant)
+            border = holm_df[(holm_df["p_raw"] < 0.05) & (~holm_df["sig_holm"])]
+            if not border.empty:
+                print("  Borderline (raw p < 0.05, Holm n.s.):")
+                for _, r in border.iterrows():
+                    print(f"    {r['endpoint']} {r['metric']} {r['pair']}: "
+                          f"p_raw={r['p_raw']:.6f}, p_holm={r['p_holm']:.4f}")
+            holm_df.to_csv(output_dir / "holm_bonferroni_family.csv", index=False)
 
     _separator("Per-Endpoint Cohen's d")
     pe_cd = per_endpoint_cohens_d(df)
