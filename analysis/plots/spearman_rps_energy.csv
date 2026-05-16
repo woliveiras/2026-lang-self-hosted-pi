@@ -1,6 +1,6 @@
 language,spearman_r,p_value,significant
-go,-0.9779,0.0,True
-rust,-0.9839,0.0,True
-python,-0.9778,0.0,True
-nodejs,-0.9697,0.0,True
-dotnet,-0.9669,0.0,True
+go,-0.9875,0.0,True
+rust,-0.9936,0.0,True
+python,-0.9873,0.0,True
+nodejs,-0.9729,0.0,True
+dotnet,-0.9944,0.0,True
