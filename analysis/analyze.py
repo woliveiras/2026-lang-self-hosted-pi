@@ -287,28 +287,31 @@ def spearman_correlation(df: pd.DataFrame) -> pd.DataFrame:
 
 ENDPOINTS = ["get_list", "get_one", "post", "put", "delete"]
 
-# Workload mix weights — declared assumption for weighted aggregation
+# Endpoints used for weighted aggregation (DELETE excluded due to
+# methodological contamination: after ~1000 rows are exhausted,
+# ~75% of DELETE requests return 404, making it a mixed workload).
+AGGREGATE_ENDPOINTS = ["get_list", "get_one", "post", "put"]
+
+# Workload mix weights — declared assumption for weighted aggregation.
+# Weights are defined over AGGREGATE_ENDPOINTS only (4 endpoints).
 WORKLOAD_MIXES: dict[str, dict[str, float]] = {
     "read-heavy": {
-        "get_list": 0.30,
-        "get_one":  0.35,
+        "get_list": 0.35,
+        "get_one":  0.40,
         "post":     0.15,
         "put":      0.10,
-        "delete":   0.10,
     },
     "uniform": {
-        "get_list": 0.20,
-        "get_one":  0.20,
-        "post":     0.20,
-        "put":      0.20,
-        "delete":   0.20,
+        "get_list": 0.25,
+        "get_one":  0.25,
+        "post":     0.25,
+        "put":      0.25,
     },
     "write-heavy": {
         "get_list": 0.10,
         "get_one":  0.20,
-        "post":     0.30,
-        "put":      0.25,
-        "delete":   0.15,
+        "post":     0.40,
+        "put":      0.30,
     },
 }
 
@@ -434,9 +437,9 @@ def per_endpoint_cohens_d(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
 def weighted_aggregate(df: pd.DataFrame) -> pd.DataFrame:
     """Compute weighted mean per language using declared workload mixes.
 
+    Uses AGGREGATE_ENDPOINTS (excludes DELETE) with weights that sum to 1.0.
     For each (language, mix), the weighted mean is:
-        sum(weight_e * mean_e for e in endpoints)
-    where mean_e is the per-endpoint mean for that language.
+        sum(weight_e * mean_e for e in AGGREGATE_ENDPOINTS)
 
     Bootstrap 95% CI: resample 30 runs per endpoint 10000 times,
     compute weighted mean each time, take 2.5th and 97.5th percentiles.
@@ -452,25 +455,25 @@ def weighted_aggregate(df: pd.DataFrame) -> pd.DataFrame:
                     continue
                 # Gather per-endpoint arrays
                 ep_data: dict[str, np.ndarray] = {}
-                for ep in ENDPOINTS:
+                for ep in AGGREGATE_ENDPOINTS:
                     vals = df[(df["language"] == lang) & (df["endpoint"] == ep)][col].dropna().values
                     if len(vals) == 0:
                         break
                     ep_data[ep] = vals
-                if len(ep_data) != len(ENDPOINTS):
+                if len(ep_data) != len(AGGREGATE_ENDPOINTS):
                     continue
 
                 # Point estimate: weighted mean of per-endpoint means
                 weighted_mean = sum(
                     weights[ep] * float(np.mean(ep_data[ep]))
-                    for ep in ENDPOINTS
+                    for ep in AGGREGATE_ENDPOINTS
                 )
 
                 # Bootstrap CI
                 boot_means = np.empty(n_boot)
                 for b in range(n_boot):
                     wm = 0.0
-                    for ep in ENDPOINTS:
+                    for ep in AGGREGATE_ENDPOINTS:
                         sample = rng.choice(ep_data[ep], size=len(ep_data[ep]), replace=True)
                         wm += weights[ep] * float(np.mean(sample))
                     boot_means[b] = wm
