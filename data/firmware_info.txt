@@ -1,0 +1,88 @@
+
+=== Pi model ===
+Raspberry Pi 5 Model B Rev 1.1
+
+=== Kernel ===
+Linux 6.12.75+rpt-rpi-2712 #1 SMP PREEMPT Debian 1:6.12.75-1+rpt1 (2026-03-11) aarch64 GNU/Linux
+
+=== OS release ===
+Debian GNU/Linux 13 (trixie) (trixie)
+
+=== Firmware (vcgencmd version) ===
+2026/02/23 10:01:39 
+Copyright (c) 2012 Broadcom
+version 85353ce4 (release) (embedded)
+
+=== Bootloader version ===
+2026/02/23 10:01:39
+version 85353ce41ce7840aa48c5cda1e77c5ad208b1331 (release)
+timestamp 1771840899
+update-time 1772705885
+capabilities 0x0000007f
+
+
+=== Bootloader config (commit / capability summary) ===
+BOOT_UART=1
+BOOT_ORDER=0xf461
+
+=== EEPROM update channel ===
+
+=== PMIC ADC snapshot (one sample) ===
+ 3V7_WL_SW_A current(0)=0.00097593A
+   3V3_SYS_A current(1)=0.12491900A
+   1V8_SYS_A current(2)=0.23715100A
+  DDR_VDD2_A current(3)=0.02147046A
+  DDR_VDDQ_A current(4)=0.00000000A
+   1V1_SYS_A current(5)=0.19713790A
+    0V8_SW_A current(6)=0.30156240A
+  VDD_CORE_A current(7)=1.34843000A
+   3V3_DAC_A current(17)=0.00012210A
+   3V3_ADC_A current(18)=0.00006105A
+   0V8_AON_A current(16)=0.00323565A
+      HDMI_A current(22)=0.02026860A
+ 3V7_WL_SW_V volt(8)=3.71091200V
+   3V3_SYS_V volt(9)=3.32952100V
+   1V8_SYS_V volt(10)=1.79682400V
+  DDR_VDD2_V volt(11)=1.10439400V
+  DDR_VDDQ_V volt(12)=0.60659280V
+   1V1_SYS_V volt(13)=1.11172000V
+    0V8_SW_V volt(14)=0.80183080V
+  VDD_CORE_V volt(15)=0.89719080V
+
+=== Throttle bits at capture time ===
+throttled=0x0
+
+=== CPU info (first core stanza) ===
+processor	: 0
+BogoMIPS	: 108.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x4
+CPU part	: 0xd0b
+CPU revision	: 1
+
+processor	: 1
+BogoMIPS	: 108.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x4
+CPU part	: 0xd0b
+CPU revision	: 1
+
+processor	: 2
+BogoMIPS	: 108.00
+Features	: fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm lrcpc dcpop asimddp
+CPU implementer	: 0x41
+CPU architecture: 8
+CPU variant	: 0x4
+CPU part	: 0xd0b
+CPU revision	: 1
+
+
+=== Memory total ===
+MemTotal:       16608176 kB
+
+=== Capture timestamp ===
+2026-05-16T21:13:32+02:00
