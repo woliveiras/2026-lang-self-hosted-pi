@@ -322,6 +322,12 @@ ENDPOINT_VARIANT_METRICS = [
     "energy_per_req_mj", "avg_power_w",
 ]
 
+# Metrics where median is used as the central tendency estimator
+# instead of mean, due to heavy right-skewness (energy_per_req_mj
+# is derived as P×t/N; low-RPS outlier runs amplify energy by 1/RPS,
+# producing extreme right tails that make mean+parametric CI unreliable).
+MEDIAN_AGGREGATE_METRICS = {"energy_per_req_mj"}
+
 
 def per_endpoint_descriptive_stats(df: pd.DataFrame) -> pd.DataFrame:
     """Descriptive statistics grouped by (language, endpoint)."""
@@ -436,14 +442,20 @@ def per_endpoint_cohens_d(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
 
 
 def weighted_aggregate(df: pd.DataFrame) -> pd.DataFrame:
-    """Compute weighted mean per language using declared workload mixes.
+    """Compute weighted central tendency per language using declared workload mixes.
 
-    Uses AGGREGATE_ENDPOINTS (excludes DELETE) with weights that sum to 1.0.
-    For each (language, mix), the weighted mean is:
-        sum(weight_e * mean_e for e in AGGREGATE_ENDPOINTS)
+    Uses AGGREGATE_ENDPOINTS with weights that sum to 1.0.
+    For each (language, mix), the weighted value is:
+        sum(weight_e * estimator(values_e) for e in AGGREGATE_ENDPOINTS)
+
+    For most metrics the estimator is np.mean.  For metrics in
+    MEDIAN_AGGREGATE_METRICS (e.g. energy_per_req_mj) the estimator is
+    np.median, because those distributions are heavily right-skewed and
+    mean + parametric CI would be misleading (CIs can go negative for a
+    strictly-positive quantity).
 
     Bootstrap 95% CI: resample 30 runs per endpoint 10000 times,
-    compute weighted mean each time, take 2.5th and 97.5th percentiles.
+    compute weighted value each time, take 2.5th and 97.5th percentiles.
     """
     rng = np.random.default_rng(42)
     n_boot = 10_000
@@ -454,6 +466,10 @@ def weighted_aggregate(df: pd.DataFrame) -> pd.DataFrame:
             for col in ENDPOINT_VARIANT_METRICS:
                 if col not in df.columns:
                     continue
+
+                use_median = col in MEDIAN_AGGREGATE_METRICS
+                estimator = np.median if use_median else np.mean
+
                 # Gather per-endpoint arrays
                 ep_data: dict[str, np.ndarray] = {}
                 for ep in AGGREGATE_ENDPOINTS:
@@ -464,30 +480,31 @@ def weighted_aggregate(df: pd.DataFrame) -> pd.DataFrame:
                 if len(ep_data) != len(AGGREGATE_ENDPOINTS):
                     continue
 
-                # Point estimate: weighted mean of per-endpoint means
-                weighted_mean = sum(
-                    weights[ep] * float(np.mean(ep_data[ep]))
+                # Point estimate: weighted central tendency of per-endpoint values
+                weighted_val = sum(
+                    weights[ep] * float(estimator(ep_data[ep]))
                     for ep in AGGREGATE_ENDPOINTS
                 )
 
                 # Bootstrap CI
-                boot_means = np.empty(n_boot)
+                boot_vals = np.empty(n_boot)
                 for b in range(n_boot):
-                    wm = 0.0
+                    wv = 0.0
                     for ep in AGGREGATE_ENDPOINTS:
                         sample = rng.choice(ep_data[ep], size=len(ep_data[ep]), replace=True)
-                        wm += weights[ep] * float(np.mean(sample))
-                    boot_means[b] = wm
-                ci_lo = float(np.percentile(boot_means, 2.5))
-                ci_hi = float(np.percentile(boot_means, 97.5))
+                        wv += weights[ep] * float(estimator(sample))
+                    boot_vals[b] = wv
+                ci_lo = float(np.percentile(boot_vals, 2.5))
+                ci_hi = float(np.percentile(boot_vals, 97.5))
 
                 records.append({
                     "mix":      mix_name,
                     "language": lang,
                     "metric":   col,
-                    "weighted_mean": round(weighted_mean, 4),
+                    "weighted_mean": round(weighted_val, 4),
                     "ci_lo":    round(ci_lo, 4),
                     "ci_hi":    round(ci_hi, 4),
+                    "estimator": "median" if use_median else "mean",
                 })
 
     return pd.DataFrame(records)
