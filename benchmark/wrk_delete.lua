@@ -1,34 +1,26 @@
 -- wrk_delete.lua: DELETE /items/:id
 -- Partitions ID space across wrk threads so each ID is hit exactly once.
--- Thread 0 → IDs 4,8,12,…  Thread 1 → IDs 5,9,13,…  etc. (stride = num_threads).
--- The DB is seeded with 100K rows for DELETE runs, so at ~2000 req/s × 30s
--- all ~60K requests hit unique real rows and return 204 (no 404 contamination).
+-- Thread 0 → IDs 1,5,9,…  Thread 1 → IDs 2,6,10,…  etc. (stride = STEP).
+-- STEP must equal the wrk -t value (benchmark.py _WRK_THREADS = 4).
+-- The DB is seeded with 100K rows; at ~1600 req/s × 30s ≈ 48K requests,
+-- max ID ≈ 48K, well within the 100K seed range.
+local STEP = 4
 
 local threads = {}
+local counter
 
 wrk.method = "DELETE"
 
--- setup() runs sequentially in the main Lua state for each worker thread.
--- Re-setting num_threads on every thread each call ensures all see the final count.
 function setup(thread)
     table.insert(threads, thread)
-    for i, t in ipairs(threads) do
-        t:set("id", i - 1)
-        t:set("num_threads", #threads)
-    end
+    thread:set("id", #threads - 1)  -- set ONLY this thread, once
 end
 
-local counter
-local step
-
--- init() runs in each worker thread's own Lua state after all setup() calls.
 function init(args)
-    local id = wrk.thread:get("id")
-    step = wrk.thread:get("num_threads")
-    counter = id  -- offset so first request() yields id + step
+    counter = wrk.thread:get("id")  -- 0, 1, 2, or 3
 end
 
 function request()
-    counter = counter + step
+    counter = counter + STEP
     return wrk.format("DELETE", "/items/" .. counter)
 end

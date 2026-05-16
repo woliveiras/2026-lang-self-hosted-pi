@@ -287,31 +287,32 @@ def spearman_correlation(df: pd.DataFrame) -> pd.DataFrame:
 
 ENDPOINTS = ["get_list", "get_one", "post", "put", "delete"]
 
-# Endpoints used for weighted aggregation (DELETE excluded due to
-# methodological contamination: after ~1000 rows are exhausted,
-# ~75% of DELETE requests return 404, making it a mixed workload).
-AGGREGATE_ENDPOINTS = ["get_list", "get_one", "post", "put"]
+# Endpoints used for weighted aggregation.
+AGGREGATE_ENDPOINTS = ["get_list", "get_one", "post", "put", "delete"]
 
 # Workload mix weights — declared assumption for weighted aggregation.
-# Weights are defined over AGGREGATE_ENDPOINTS only (4 endpoints).
+# Weights are defined over all 5 endpoints.
 WORKLOAD_MIXES: dict[str, dict[str, float]] = {
     "read-heavy": {
-        "get_list": 0.35,
-        "get_one":  0.40,
+        "get_list": 0.30,
+        "get_one":  0.35,
         "post":     0.15,
         "put":      0.10,
+        "delete":   0.10,
     },
     "uniform": {
-        "get_list": 0.25,
-        "get_one":  0.25,
-        "post":     0.25,
-        "put":      0.25,
+        "get_list": 0.20,
+        "get_one":  0.20,
+        "post":     0.20,
+        "put":      0.20,
+        "delete":   0.20,
     },
     "write-heavy": {
         "get_list": 0.10,
         "get_one":  0.20,
-        "post":     0.40,
-        "put":      0.30,
+        "post":     0.30,
+        "put":      0.25,
+        "delete":   0.15,
     },
 }
 

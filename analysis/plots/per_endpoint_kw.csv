@@ -23,9 +23,9 @@ put,p99_ms,30.1952,4e-06,True,0.1807
 put,ram_peak_mb,143.0705,0.0,True,0.9591
 put,energy_per_req_mj,77.7865,0.0,True,0.5089
 put,avg_power_w,102.8755,0.0,True,0.6819
-delete,rps,77.2069,0.0,True,0.5049
-delete,rps_per_mb,140.6824,0.0,True,0.9426
-delete,p99_ms,69.628,0.0,True,0.4526
-delete,ram_peak_mb,143.0542,0.0,True,0.959
-delete,energy_per_req_mj,85.5345,0.0,True,0.5623
-delete,avg_power_w,74.3773,0.0,True,0.4854
+delete,rps,80.5496,0.0,True,0.5279
+delete,rps_per_mb,143.0464,0.0,True,0.9589
+delete,p99_ms,136.2414,0.0,True,0.912
+delete,ram_peak_mb,143.0553,0.0,True,0.959
+delete,energy_per_req_mj,80.4065,0.0,True,0.5269
+delete,avg_power_w,74.366,0.0,True,0.4853
