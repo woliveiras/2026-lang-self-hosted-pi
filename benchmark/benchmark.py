@@ -61,8 +61,14 @@ ENDPOINT_CONFIGS: dict[str, tuple[Path, str]] = {
     "get_one":  (BENCHMARK_DIR / "wrk_get_one.lua",   "/items"),  # Lua script cycles IDs
     "put":      (BENCHMARK_DIR / "wrk_put.lua",       "/items"),  # Lua script cycles IDs
     "delete":   (BENCHMARK_DIR / "wrk_delete.lua",    "/items"),  # Lua script cycles IDs
+    "mixed":    (BENCHMARK_DIR / "wrk_mixed.lua",     "/items"),  # 30/35/15/10/10 mix in one wrk window
 }
 ALL_ENDPOINTS = list(ENDPOINT_CONFIGS.keys())
+
+# Endpoints whose DB needs the 100K row seed (DELETE-style: each request
+# destroys or walks a unique row, so we need enough rows to outlast the
+# 30s wrk window across all wrk threads).
+LARGE_SEED_ENDPOINTS = {"delete", "mixed"}
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -79,8 +85,10 @@ THERMAL_DELTA_C = 5.0
 COOLDOWN_POLL_S = 5.0
 COOLDOWN_MAX_S = 300.0         # Abort cooldown wait after 5 min (ambient drift)
 SERVER_LOG_DIR = Path(tempfile.gettempdir()) / "bench-server-logs"
+HEAP_SNAPSHOT_DIR = DATA_DIR / "heap-snapshots"  # per-run memory time series (JSON)
 CPU_GOVERNOR_PATH = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
 PI_MODEL_PATH = Path("/proc/device-tree/model")
+DROP_CACHES_PATH = Path("/proc/sys/vm/drop_caches")
 IS_LINUX = platform.system() == "Linux"
 
 # Number of seed rows for DELETE endpoint (enough to avoid 404 contamination).
@@ -94,7 +102,8 @@ PMIC_SAMPLE_INTERVAL_S = 1.0   # sample every 1s during wrk window
 # Rails that represent input/monitoring (not consumption); excluded from sum.
 PMIC_EXCLUDED_RAIL_PREFIXES = ("EXT5V", "BATT")
 
-# CSV column order (24 columns) — 20 spec columns + endpoint + ram_idle_mb + avg_power_w + energy_per_req_mj
+# CSV column order. New columns are appended at the end of the existing
+# schema so older analysis scripts that read by name stay backwards-compatible.
 CSV_FIELDNAMES = [
     "run_id", "language", "endpoint", "run_number", "is_warmup",
     "rps", "p50_ms", "p75_ms", "p90_ms", "p99_ms", "errors",
@@ -104,6 +113,12 @@ CSV_FIELDNAMES = [
     "avg_power_w", "energy_per_req_mj",
     "cpu_governor", "swap_mb", "pi_model", "kernel_version",
     "timestamp_utc",
+    # --- Extensions for the May 2026 re-collection ---
+    "connections",          # wrk -c value used for this run
+    "cold_cache",           # "true" if drop_caches was issued before this run
+    "pss_peak_kb",          # peak Pss summed across pgroup (from /proc/<pid>/smaps_rollup)
+    "vm_data_peak_kb",      # peak VmData summed across pgroup (heap+stack anon proxy)
+    "heap_snapshot_path",   # relative path to per-run memory JSON, or empty
 ]
 
 ALL_LANGUAGES = ["go", "rust", "python", "nodejs", "dotnet"]
@@ -299,6 +314,97 @@ def read_rss_kb(pid: int) -> int:
     except (subprocess.CalledProcessError, ValueError, FileNotFoundError):
         pass
     return total
+
+
+def _read_proc_smaps_rollup_pss_kb(pid: int) -> int:
+    """Read Pss (proportional set size) from /proc/<pid>/smaps_rollup, in kB.
+
+    Pss is RSS adjusted for shared memory (each shared page is divided across
+    the processes mapping it). For multi-worker servers (granian, .NET thread
+    pool), Pss avoids double-counting shared code pages that RSS inflates.
+    Returns 0 on any read error (file missing on older kernels, perm denied).
+    """
+    try:
+        raw = open(f"/proc/{pid}/smaps_rollup", "rb").read().decode("ascii", "ignore")
+    except (FileNotFoundError, PermissionError, OSError):
+        return 0
+    for line in raw.splitlines():
+        if line.startswith("Pss:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1])
+                except ValueError:
+                    return 0
+    return 0
+
+
+def _read_proc_status_vm_data_kb(pid: int) -> int:
+    """Read VmData from /proc/<pid>/status, in kB.
+
+    VmData is the size of writable anonymous mappings (heap + writable BSS +
+    stack-adjacent allocations). It excludes code/text pages, so it tracks
+    application data allocations more cleanly than RSS, and is a reasonable
+    cross-language heap proxy (Go heap, Rust allocator, V8 heap, CPython
+    arenas, .NET GC heap all show up here).
+    """
+    try:
+        raw = open(f"/proc/{pid}/status", "rb").read().decode("ascii", "ignore")
+    except (FileNotFoundError, PermissionError, OSError):
+        return 0
+    for line in raw.splitlines():
+        if line.startswith("VmData:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1])
+                except ValueError:
+                    return 0
+    return 0
+
+
+def read_pss_kb(pid: int) -> int:
+    """Sum Pss across the process and all descendants. Linux only."""
+    if not IS_LINUX:
+        return 0
+    return sum(_read_proc_smaps_rollup_pss_kb(p) for p in _get_pgroup_pids(pid))
+
+
+def read_vm_data_kb(pid: int) -> int:
+    """Sum VmData across the process and all descendants. Linux only."""
+    if not IS_LINUX:
+        return 0
+    return sum(_read_proc_status_vm_data_kb(p) for p in _get_pgroup_pids(pid))
+
+
+# ---------------------------------------------------------------------------
+# Page cache flush (cold-cache startup measurement)
+# ---------------------------------------------------------------------------
+
+def drop_page_caches() -> bool:
+    """Sync filesystems and flush the page cache. Requires sudo (NOPASSWD or pre-auth).
+
+    Returns True on success, False otherwise. Safe to call on macOS (no-op).
+    Used to make startup_s reflect cold-cache disk reads for shared libraries
+    and binary code pages, instead of the warm-cache best case.
+    """
+    if not IS_LINUX:
+        return False
+    try:
+        subprocess.run(["sync"], check=True, timeout=5)
+        # tee needs sudo because /proc/sys/vm/drop_caches is root-owned.
+        subprocess.run(
+            ["sudo", "-n", "tee", str(DROP_CACHES_PATH)],
+            input=b"3\n", check=True, timeout=5,
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        return True
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError) as exc:
+        print(
+            f"  [warn] drop_caches failed ({exc}); leaving page cache intact",
+            file=sys.stderr, flush=True,
+        )
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -501,12 +607,22 @@ class _CpuSampler:
 # ---------------------------------------------------------------------------
 
 class _MetricsPoller:
-    """Background thread that polls RAM and CPU during the wrk window."""
+    """Background thread that polls RAM and CPU during the wrk window.
 
-    def __init__(self, pid: int):
+    Captures peak RSS, peak Pss (Linux only), peak VmData (Linux only),
+    and average CPU. If *snapshot_path* is set, also dumps a full per-sample
+    time series to that JSON file when stopped, for offline heap analysis.
+    """
+
+    def __init__(self, pid: int, snapshot_path: Path | None = None):
         self.pid = pid
         self.peak_rss_kb: int = 0
+        self.peak_pss_kb: int = 0
+        self.peak_vm_data_kb: int = 0
         self.cpu_samples: list[float] = []
+        self._snapshot_path = snapshot_path
+        self._series: list[dict] = []
+        self._t0 = time.monotonic()
         self._stop = threading.Event()
         self._sampler = _CpuSampler(pid)
 
@@ -517,16 +633,40 @@ class _MetricsPoller:
     def stop(self) -> None:
         self._stop.set()
         self._thread.join(timeout=STOP_GRACE_S)
+        if self._snapshot_path is not None and self._series:
+            try:
+                import json as _json
+                self._snapshot_path.parent.mkdir(parents=True, exist_ok=True)
+                self._snapshot_path.write_text(_json.dumps(self._series))
+            except OSError as exc:
+                print(
+                    f"  [warn] failed to write memory snapshot {self._snapshot_path}: {exc}",
+                    file=sys.stderr, flush=True,
+                )
 
     def _run(self) -> None:
         while not self._stop.is_set():
             rss = read_rss_kb(self.pid)
+            pss = read_pss_kb(self.pid) if IS_LINUX else 0
+            vm_data = read_vm_data_kb(self.pid) if IS_LINUX else 0
             if rss > self.peak_rss_kb:
                 self.peak_rss_kb = rss
+            if pss > self.peak_pss_kb:
+                self.peak_pss_kb = pss
+            if vm_data > self.peak_vm_data_kb:
+                self.peak_vm_data_kb = vm_data
             cpu = self._sampler.sample_pct()
             if cpu is not None:
                 # Keep all valid samples (including 0.0) to avoid upward bias.
                 self.cpu_samples.append(cpu)
+            if self._snapshot_path is not None:
+                self._series.append({
+                    "t": round(time.monotonic() - self._t0, 3),
+                    "rss_kb": rss,
+                    "pss_kb": pss,
+                    "vm_data_kb": vm_data,
+                    "cpu_pct": cpu if cpu is not None else 0.0,
+                })
             self._stop.wait(RAM_POLL_INTERVAL_S)
 
     @property
@@ -854,26 +994,27 @@ def _parse_wrk_output(output: str) -> dict:
     return result
 
 
-def run_wrk(port: int, endpoint: str = "post") -> dict:
+def run_wrk(port: int, endpoint: str = "post", connections: int | None = None) -> dict:
     """Run wrk and return parsed metrics. Raises WrkError on failure.
 
     If --remote-wrk wait is configured, writes a request file and waits
     for the Mac-side wrk_runner.py to deliver results.
     Otherwise, wrk runs co-located on the Pi.
     """
+    c = connections if connections is not None else _WRK_CONNECTIONS
     if _REMOTE_WRK_MODE == "wait":
-        return _run_wrk_wait(port, endpoint)
-    return _run_wrk_local(port, endpoint)
+        return _run_wrk_wait(port, endpoint, c)
+    return _run_wrk_local(port, endpoint, c)
 
 
-def _run_wrk_local(port: int, endpoint: str = "post") -> dict:
+def _run_wrk_local(port: int, endpoint: str, connections: int) -> dict:
     """Run wrk co-located on the Pi."""
     lua_script, url_path = ENDPOINT_CONFIGS[endpoint]
     url = f"http://127.0.0.1:{port}{url_path}"
     cmd = [
         "wrk",
         f"-t{_WRK_THREADS}",
-        f"-c{_WRK_CONNECTIONS}",
+        f"-c{connections}",
         f"-d{_WRK_DURATION}",
         "-T30s",
         "-L",
@@ -893,7 +1034,7 @@ def _run_wrk_local(port: int, endpoint: str = "post") -> dict:
     return _parse_wrk_output(out.stdout)
 
 
-def _run_wrk_wait(port: int, endpoint: str = "post") -> dict:
+def _run_wrk_wait(port: int, endpoint: str, connections: int) -> dict:
     """Wait for external wrk_runner.py (on the Mac) to deliver results.
 
     Protocol:
@@ -912,7 +1053,7 @@ def _run_wrk_wait(port: int, endpoint: str = "post") -> dict:
     request = {
         "port": port,
         "threads": _WRK_THREADS,
-        "connections": _WRK_CONNECTIONS,
+        "connections": connections,
         "duration": _WRK_DURATION,
         "endpoint": endpoint,
         "lua_script": lua_script.name,
@@ -967,10 +1108,10 @@ def reseed_db(endpoint: str = "post") -> bool:
     all retries) skips the current run rather than killing the whole session.
     The skipped run produces no CSV row.
 
-    For DELETE endpoints, seeds 100K rows to ensure all requests within the
-    30s wrk window hit real rows (avoids 404 contamination).
+    For DELETE and MIXED endpoints, seeds 100K rows to ensure all requests
+    within the 30s wrk window hit real rows (avoids 404 contamination).
     """
-    rows = DELETE_SEED_ROWS if endpoint == "delete" else DEFAULT_SEED_ROWS
+    rows = DELETE_SEED_ROWS if endpoint in LARGE_SEED_ENDPOINTS else DEFAULT_SEED_ROWS
     result = subprocess.run(
         [sys.executable, str(SETUP_DB_SCRIPT), "--rows", str(rows)],
         capture_output=True, text=True,
@@ -1015,12 +1156,22 @@ def execute_run(
     system_info: dict,
     endpoint: str = "post",
     power_reader: "PmicPowerReader | None" = None,
+    connections: int = 30,
+    cold_cache: bool = False,
+    heap_snapshot: bool = False,
 ) -> None:
     """Execute one benchmark run and append result to CSV."""
     run_id = str(uuid.uuid4())
     timestamp_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     label = "warmup" if is_warmup else f"run {run_number}"
+
+    # Optional cold-cache pre-flight: flush page cache BEFORE seeding + start
+    # so that both DB pages and shared-library pages are read from disk.
+    actually_cold = False
+    if cold_cache and not is_warmup:
+        actually_cold = drop_page_caches()
+
     print(f"  [{language}/{endpoint}] {label} — seeding DB...", flush=True)
     if not reseed_db(endpoint=endpoint):
         return
@@ -1038,8 +1189,18 @@ def execute_run(
     ram_idle_mb = read_rss_kb(pid) / 1024.0
     print(f"  [{language}/{endpoint}] {label} - idle RAM={ram_idle_mb:.1f}MB", flush=True)
 
+    # Optional per-run memory time series for offline heap analysis
+    snapshot_path: Path | None = None
+    snapshot_rel = ""
+    if heap_snapshot and not is_warmup:
+        snapshot_path = HEAP_SNAPSHOT_DIR / f"{language}_{endpoint}_c{connections}_{run_id}.json"
+        try:
+            snapshot_rel = str(snapshot_path.relative_to(REPO_ROOT))
+        except ValueError:
+            snapshot_rel = str(snapshot_path)
+
     # Start metrics poller and optional power sampler
-    poller = _MetricsPoller(pid)
+    poller = _MetricsPoller(pid, snapshot_path=snapshot_path)
     poller.start()
 
     power_sampler: _PowerSampler | None = None
@@ -1048,9 +1209,9 @@ def execute_run(
         power_sampler.start()
 
     # Run wrk
-    print(f"  [{language}/{endpoint}] {label} - running wrk...", flush=True)
+    print(f"  [{language}/{endpoint}] {label} - running wrk (c={connections})...", flush=True)
     try:
-        wrk = run_wrk(port, endpoint)
+        wrk = run_wrk(port, endpoint, connections=connections)
     except WrkError as exc:
         poller.stop()
         if power_sampler is not None:
@@ -1073,10 +1234,11 @@ def execute_run(
     avg_power_w = power_sampler.avg_watts if power_sampler is not None else 0.0
 
     _power_str = f" power={avg_power_w:.2f}W" if avg_power_w > 0 else ""
+    _pss_str = f" pss={poller.peak_pss_kb/1024.0:.1f}MB" if poller.peak_pss_kb else ""
     print(
         f"  [{language}/{endpoint}] {label} - "
         f"rps={wrk['rps']:.0f} p50={wrk['p50_ms']:.1f}ms p99={wrk['p99_ms']:.1f}ms "
-        f"RAM={ram_peak_mb:.1f}MB CPU={cpu_avg_pct:.1f}%{_power_str}",
+        f"RAM={ram_peak_mb:.1f}MB{_pss_str} CPU={cpu_avg_pct:.1f}%{_power_str}",
         flush=True,
     )
 
@@ -1115,6 +1277,11 @@ def execute_run(
         "energy_per_req_mj": round(energy_per_req_mj, 4),
         **system_info,
         "timestamp_utc": timestamp_utc,
+        "connections": connections,
+        "cold_cache": str(actually_cold).lower(),
+        "pss_peak_kb": poller.peak_pss_kb,
+        "vm_data_peak_kb": poller.peak_vm_data_kb,
+        "heap_snapshot_path": snapshot_rel,
     }
 
     append_row(output_csv, row)
@@ -1124,31 +1291,39 @@ def execute_run(
 # ---------------------------------------------------------------------------
 
 def build_run_plan(
-    languages: list[str], endpoints: list[str], runs: int, warmup: int, seed: int
-) -> list[tuple[str, str, int, bool]]:
+    languages: list[str],
+    endpoints: list[str],
+    connections_list: list[int],
+    runs: int,
+    warmup: int,
+    seed: int,
+) -> list[tuple[str, str, int, int, bool]]:
     """
-    Returns list of (language, endpoint, run_number, is_warmup).
+    Returns list of (language, endpoint, connections, run_number, is_warmup).
     Warmup runs come first (run_number 1..warmup, is_warmup=True).
     Measured runs (run_number 1..runs, is_warmup=False) are randomized
-    across languages and endpoints to reduce position bias (RF3).
+    across languages, endpoints, and connection levels to reduce position
+    bias (RF3).
 
     The shuffle uses a deterministic seed for reproducibility of the
     replication package; the chosen seed is logged by run_all().
     """
-    plan: list[tuple[str, str, int, bool]] = []
+    plan: list[tuple[str, str, int, int, bool]] = []
 
-    # Warmup first for each language × endpoint (not shuffled — consistent ordering)
+    # Warmup first for each (language, endpoint, connections) cell (not shuffled).
     for lang in languages:
         for ep in endpoints:
-            for i in range(1, warmup + 1):
-                plan.append((lang, ep, i, True))
+            for c in connections_list:
+                for i in range(1, warmup + 1):
+                    plan.append((lang, ep, c, i, True))
 
     # Measured runs shuffled with a seeded RNG
-    measured: list[tuple[str, str, int, bool]] = []
+    measured: list[tuple[str, str, int, int, bool]] = []
     for lang in languages:
         for ep in endpoints:
-            for i in range(1, runs + 1):
-                measured.append((lang, ep, i, False))
+            for c in connections_list:
+                for i in range(1, runs + 1):
+                    measured.append((lang, ep, c, i, False))
     rng = random.Random(seed)
     rng.shuffle(measured)
     plan.extend(measured)
@@ -1165,6 +1340,21 @@ def run_all(args: argparse.Namespace) -> None:
         print(f"[info] No --output given; writing to {output_csv}", flush=True)
     languages: list[str] = [l.strip() for l in args.languages.split(",") if l.strip()]
     endpoints: list[str] = [e.strip() for e in args.endpoints.split(",") if e.strip()]
+
+    # Concurrency sweep: --connections-sweep "30,60,120,240" overrides --connections.
+    # Without sweep, a single connection level is used (default 30).
+    if args.connections_sweep:
+        try:
+            connections_list = [int(c.strip()) for c in args.connections_sweep.split(",") if c.strip()]
+        except ValueError:
+            print(f"[ERROR] Invalid --connections-sweep: {args.connections_sweep!r}", file=sys.stderr)
+            sys.exit(1)
+        if not connections_list:
+            print("[ERROR] --connections-sweep parsed to empty list", file=sys.stderr)
+            sys.exit(1)
+    else:
+        connections_list = [args.connections]
+
     configs = _server_configs(args.port)
 
     # Validate requested languages exist in config
@@ -1193,17 +1383,22 @@ def run_all(args: argparse.Namespace) -> None:
           f"model={system_info['pi_model']!r} "
           f"kernel={system_info['kernel_version']}", flush=True)
     print(f"[info] wrk: mode={wrk_mode} threads={_WRK_THREADS} "
-          f"connections={_WRK_CONNECTIONS} duration={_WRK_DURATION}", flush=True)
+          f"connections={','.join(str(c) for c in connections_list)} duration={_WRK_DURATION}", flush=True)
     print(f"[info] Endpoints: {', '.join(endpoints)}", flush=True)
+    if args.drop_caches:
+        print("[info] Page cache drop ENABLED before each measured run (requires sudo NOPASSWD on tee)", flush=True)
+    if args.heap_snapshot:
+        print(f"[info] Per-run memory snapshots ENABLED -> {HEAP_SNAPSHOT_DIR}", flush=True)
 
     baseline_temp = get_temperature_c()
     print(f"[info] Baseline temperature: {baseline_temp:.1f}°C", flush=True)
     print(f"[info] Shuffle seed: {args.seed}", flush=True)
 
-    plan = build_run_plan(languages, endpoints, args.runs, args.warmup, args.seed)
+    plan = build_run_plan(languages, endpoints, connections_list, args.runs, args.warmup, args.seed)
     total = len(plan)
     print(f"[info] Planned {total} runs ({args.warmup} warmup + {args.runs} measured "
-          f"per language × {len(endpoints)} endpoints × {len(languages)} languages)", flush=True)
+          f"per language × {len(endpoints)} endpoints × {len(languages)} languages "
+          f"× {len(connections_list)} connection level(s))", flush=True)
 
     # Instantiate PMIC power reader (enabled unless --no-power)
     power_reader: PmicPowerReader | None = None
@@ -1213,8 +1408,9 @@ def run_all(args: argparse.Namespace) -> None:
             power_reader = None
 
     try:
-        for i, (lang, endpoint, run_number, is_warmup) in enumerate(plan, 1):
-            print(f"\n[{i}/{total}] {lang}/{endpoint} run_number={run_number} warmup={is_warmup}", flush=True)
+        for i, (lang, endpoint, connections, run_number, is_warmup) in enumerate(plan, 1):
+            print(f"\n[{i}/{total}] {lang}/{endpoint} c={connections} "
+                  f"run_number={run_number} warmup={is_warmup}", flush=True)
             execute_run(
                 language=lang,
                 config=configs[lang],
@@ -1225,6 +1421,9 @@ def run_all(args: argparse.Namespace) -> None:
                 system_info=system_info,
                 endpoint=endpoint,
                 power_reader=power_reader,
+                connections=connections,
+                cold_cache=args.drop_caches,
+                heap_snapshot=args.heap_snapshot,
             )
             # Thermal cooldown between runs (RF4)
             thermal_cooldown(baseline_temp)
@@ -1250,8 +1449,8 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Benchmark harness for 2026-lang-self-hosted-pi",
     )
-    parser.add_argument("--runs", type=int, default=30,
-                        help="Number of measured runs per server (default: 30)")
+    parser.add_argument("--runs", type=int, default=50,
+                        help="Number of measured runs per (language, endpoint, connections) cell (default: 50)")
     parser.add_argument("--warmup", type=int, default=3,
                         help="Number of warmup runs to discard (default: 3)")
     parser.add_argument("--port", type=int, default=8080,
@@ -1276,7 +1475,21 @@ def parse_args() -> argparse.Namespace:
                              "Fixed for reproducibility of the replication package.")
     parser.add_argument("--connections", type=int, default=30,
                         help="Number of concurrent wrk connections (default: 30). "
-                             "Reduce to eliminate HTTP errors in slower runtimes.")
+                             "Ignored when --connections-sweep is given.")
+    parser.add_argument("--connections-sweep", default=None,
+                        help="Comma-separated list of concurrency levels to sweep, "
+                             "e.g. '30,60,120,240'. When set, the harness runs each level "
+                             "as an independent treatment (rows tagged in the `connections` CSV column). "
+                             "Overrides --connections.")
+    parser.add_argument("--drop-caches", action="store_true",
+                        help="Run `sync && echo 3 > /proc/sys/vm/drop_caches` before each measured run. "
+                             "Forces cold-cache disk reads so startup_s reflects worst case. "
+                             "Requires `sudo -n tee` to succeed (configure NOPASSWD for the user, "
+                             "or run the harness under sudo). Rows are tagged in the `cold_cache` CSV column.")
+    parser.add_argument("--heap-snapshot", action="store_true",
+                        help="For each measured run, write a per-sample memory time series "
+                             "(RSS, Pss, VmData, CPU) to data/heap-snapshots/<run-id>.json. "
+                             "Per-run path stored in `heap_snapshot_path` CSV column.")
     parser.add_argument("--remote-wrk", choices=["wait"],
                         help="Offload wrk to a remote machine. "
                              "'wait': Pi writes /tmp/bench_wrk_request.json and waits "
@@ -1287,9 +1500,6 @@ def parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = parse_args()
-
-    # Apply --connections override
-    _WRK_CONNECTIONS = args.connections
 
     # Configure remote wrk if requested
     if args.remote_wrk:
