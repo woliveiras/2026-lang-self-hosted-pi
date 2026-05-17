@@ -85,7 +85,10 @@ THERMAL_ZONE = Path("/sys/class/thermal/thermal_zone0/temp")
 THERMAL_DELTA_C = 5.0
 COOLDOWN_POLL_S = 5.0
 COOLDOWN_MAX_S = 300.0         # Abort cooldown wait after 5 min (ambient drift)
-SERVER_LOG_DIR = Path(tempfile.gettempdir()) / "bench-server-logs"
+SERVER_LOG_DIR = Path(
+    os.environ.get("BENCH_SERVER_LOG_DIR")
+    or (DATA_DIR / "bench-server-logs")
+)  # Avoid /tmp by default — tmpfs ENOSPC on long runs with verbose servers.
 HEAP_SNAPSHOT_DIR = DATA_DIR / "heap-snapshots"  # per-run memory time series (JSON)
 HEAP_PROFILE_DIR = DATA_DIR / "heap-profiles"    # native heap dumps (pprof/tracemalloc/heapsnapshot/json)
 CPU_GOVERNOR_PATH = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
