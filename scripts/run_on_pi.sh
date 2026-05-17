@@ -81,10 +81,15 @@ echo "=== Pre-run state ==="
 cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || true
 vcgencmd measure_temp 2>/dev/null || true
 uname -a
+echo "--- disk ---"
+df -h / /tmp 2>/dev/null || true
 echo
 
-# Clean stale wrk protocol files from any previous interrupted run.
+# Clean stale wrk protocol files and any legacy /tmp log dir from previous
+# interrupted runs. Server logs now go to data/bench-server-logs/ (disk),
+# but we still purge /tmp/bench-server-logs in case an old harness wrote there.
 rm -f /tmp/bench_wrk_request.json /tmp/bench_wrk_result.txt
+rm -rf /tmp/bench-server-logs 2>/dev/null || true
 
 # -----------------------------------------------------------------------------
 # Phase 1: main dataset (all endpoints x all stacks @ c=30, N=$RUNS)
