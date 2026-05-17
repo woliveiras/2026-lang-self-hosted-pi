@@ -17,7 +17,19 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-OUT="data/benchmarks_python_multiworker.csv"
+TS="$(date +%Y%m%d_%H%M%S)"
+OUT="data/benchmarks_python_multiworker_${TS}.csv"
+LOG_DIR="data/bench-server-logs"
+LOG="${LOG_DIR}/run_python_multiworker_${TS}.log"
+mkdir -p "$LOG_DIR"
+
+# Mirror all stdout/stderr to the log file
+exec > >(tee -a "$LOG") 2>&1
+
+echo "=== Run started: $(date -Is) ==="
+echo "Output CSV: $OUT"
+echo "Log file:   $LOG"
+echo
 
 # Sanity checks
 command -v wrk >/dev/null || { echo "ERROR: wrk not found"; exit 1; }
@@ -49,6 +61,7 @@ python3 benchmark/benchmark.py \
     --output "$OUT"
 
 echo
-echo "=== Done ==="
-echo "Wrote: $OUT"
+echo "=== Done: $(date -Is) ==="
+echo "Wrote CSV: $OUT"
+echo "Wrote log: $LOG"
 wc -l "$OUT"
