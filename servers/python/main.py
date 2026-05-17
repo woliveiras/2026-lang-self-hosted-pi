@@ -9,7 +9,32 @@ from pydantic import BaseModel
 
 DB_PATH = os.environ.get("DB_PATH", "../../data/benchmark.db")
 
+# Heap profiling (PROFILE_HEAP=1). Start tracemalloc as early as possible
+# so allocations during startup are captured. Defaults: off (zero overhead).
+_HEAP_PROFILE_ENABLED = os.environ.get("PROFILE_HEAP") == "1"
+_HEAP_PROFILE_DIR = os.environ.get("HEAP_PROFILE_DIR", "/tmp")
+if _HEAP_PROFILE_ENABLED:
+    import tracemalloc
+    tracemalloc.start(25)  # capture up to 25 frames per allocation
+
 app = FastAPI()
+
+
+@app.get("/debug/heap")
+def debug_heap():
+    """Dump a tracemalloc snapshot to disk and return the path.
+
+    Only available when the server is started with PROFILE_HEAP=1.
+    Returns 404 otherwise so it does not advertise itself in production.
+    """
+    if not _HEAP_PROFILE_ENABLED:
+        raise HTTPException(status_code=404, detail="not found")
+    import tracemalloc as _tm
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    path = os.path.join(_HEAP_PROFILE_DIR, f"python-{os.getpid()}-{ts}.tracemalloc")
+    snap = _tm.take_snapshot()
+    snap.dump(path)
+    return {"path": path, "language": "python"}
 
 
 def get_conn() -> sqlite3.Connection:

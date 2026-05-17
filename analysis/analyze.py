@@ -56,13 +56,19 @@ except ImportError:
 
 LANGUAGES = ["go", "rust", "python", "nodejs", "dotnet"]
 
+# Appendix-only variants: kept out of the primary analysis to avoid mixing
+# heterogeneous treatments (e.g. python-1w is single-worker Python and would
+# inflate within-group variance if pooled with the 4-worker `python` rows).
+APPENDIX_LANGUAGES = ["python-1w"]
+
 # Okabe-Ito palette — colorblind-safe
 LANGUAGE_COLORS = {
-    "go":     "#56B4E9",
-    "rust":   "#E69F00",
-    "python": "#0072B2",
-    "nodejs": "#009E73",
-    "dotnet": "#CC79A7",
+    "go":        "#56B4E9",
+    "rust":      "#E69F00",
+    "python":    "#0072B2",
+    "python-1w": "#88BBFF",
+    "nodejs":    "#009E73",
+    "dotnet":    "#CC79A7",
 }
 
 # Metrics to analyse and their human-readable labels
@@ -76,6 +82,9 @@ METRICS: dict[str, str] = {
     "p99_ms":            "Latency p99 (ms)",
     "avg_power_w":       "Average power (W)",
     "energy_per_req_mj": "Energy per request (mJ)",
+    # Memory shape metrics (May 2026 re-collection)
+    "pss_peak_kb":       "Peak Pss (kB)",
+    "vm_data_peak_kb":   "Peak VmData (kB)",
 }
 
 # ---------------------------------------------------------------------------
@@ -87,7 +96,33 @@ def load_data(csv_path: Path) -> pd.DataFrame:
     # Normalise is_warmup: accept both bool and string representations
     df["is_warmup"] = df["is_warmup"].astype(str).str.lower()
     df = df[df["is_warmup"] == "false"].copy()
+    # Forward-compat: ensure new columns exist with safe defaults if loading
+    # a pre-May-2026 CSV (so the same script analyses old and new datasets).
+    if "connections" not in df.columns:
+        df["connections"] = 30
+    if "cold_cache" not in df.columns:
+        df["cold_cache"] = "false"
+    for col in ("pss_peak_kb", "vm_data_peak_kb"):
+        if col not in df.columns:
+            df[col] = pd.NA
+    df["connections"] = pd.to_numeric(df["connections"], errors="coerce").fillna(30).astype(int)
+    df["cold_cache"] = df["cold_cache"].astype(str).str.lower()
     return df
+
+
+def filter_primary(df: pd.DataFrame, connections: int = 30, cold_cache: bool = False) -> pd.DataFrame:
+    """Return the canonical slice used for RQ1–RQ4 main tables.
+
+    By default this is c=30 + warm cache + only the 5 primary languages.
+    Pass ``connections=None`` or ``cold_cache=None`` to keep all values.
+    """
+    out = df[df["language"].isin(LANGUAGES)].copy()
+    if connections is not None:
+        out = out[out["connections"] == connections]
+    if cold_cache is not None:
+        flag = "true" if cold_cache else "false"
+        out = out[out["cold_cache"] == flag]
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -287,6 +322,12 @@ def spearman_correlation(df: pd.DataFrame) -> pd.DataFrame:
 
 ENDPOINTS = ["get_list", "get_one", "post", "put", "delete"]
 
+# `mixed` is a single-window realistic workload mix (30/35/15/10/10).
+# It is analysed separately from the per-endpoint tables because the
+# weighted aggregate is computed analytically over ENDPOINTS, while
+# `mixed` is the empirical counterpart.
+MIXED_ENDPOINT = "mixed"
+
 # Endpoints used for weighted aggregation.
 AGGREGATE_ENDPOINTS = ["get_list", "get_one", "post", "put", "delete"]
 
@@ -320,6 +361,7 @@ WORKLOAD_MIXES: dict[str, dict[str, float]] = {
 ENDPOINT_VARIANT_METRICS = [
     "rps", "rps_per_mb", "p99_ms", "ram_peak_mb",
     "energy_per_req_mj", "avg_power_w",
+    "pss_peak_kb", "vm_data_peak_kb",
 ]
 
 # Metrics where median is used as the central tendency estimator
@@ -567,6 +609,135 @@ def weighted_aggregate(df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# Concurrency sweep, mixed workload, python-worker appendix
+# ---------------------------------------------------------------------------
+
+def concurrency_sweep_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """Summarise (language, connections) cells for the saturation analysis.
+
+    Operates on whatever connection levels are present in the slice; if the
+    dataset has only c=30 this returns the base table. Aimed at the
+    `get_one` endpoint by default since that is the dominant read path used
+    in the paper's saturation discussion.
+    """
+    records = []
+    for ep in sorted(df["endpoint"].unique()):
+        sub_ep = df[df["endpoint"] == ep]
+        connection_levels = sorted(sub_ep["connections"].unique())
+        if len(connection_levels) < 2 and connection_levels == [30]:
+            # No sweep data for this endpoint
+            continue
+        for lang in sorted(sub_ep["language"].unique()):
+            for c in connection_levels:
+                sub = sub_ep[(sub_ep["language"] == lang) & (sub_ep["connections"] == c)]
+                if sub.empty:
+                    continue
+                series_rps = sub["rps"].dropna()
+                series_p99 = sub["p99_ms"].dropna()
+                series_err = sub["errors"].dropna()
+                records.append({
+                    "endpoint":     ep,
+                    "language":     lang,
+                    "connections":  c,
+                    "n":            len(series_rps),
+                    "rps_median":   round(series_rps.median(), 2) if not series_rps.empty else float("nan"),
+                    "rps_iqr":      round(series_rps.quantile(0.75) - series_rps.quantile(0.25), 2)
+                                    if not series_rps.empty else float("nan"),
+                    "p99_median":   round(series_p99.median(), 3) if not series_p99.empty else float("nan"),
+                    "errors_total": int(series_err.sum()) if not series_err.empty else 0,
+                })
+    return pd.DataFrame(records)
+
+
+def mixed_workload_summary(df: pd.DataFrame) -> pd.DataFrame:
+    """Descriptive stats for the empirical mixed-workload endpoint.
+
+    Complements the analytic weighted_aggregate(): the mixed endpoint is
+    a single wrk window with 30/35/15/10/10 mix of all 5 CRUD operations.
+    Returns an empty DataFrame if no `mixed` rows are present.
+    """
+    sub_all = df[df["endpoint"] == MIXED_ENDPOINT]
+    if sub_all.empty:
+        return pd.DataFrame()
+    records = []
+    for lang in sorted(sub_all["language"].unique()):
+        sub = sub_all[sub_all["language"] == lang]
+        for col in ENDPOINT_VARIANT_METRICS:
+            if col not in sub.columns:
+                continue
+            series = sub[col].dropna()
+            if series.empty:
+                continue
+            records.append({
+                "language": lang,
+                "metric":   col,
+                "n":        len(series),
+                "median":   round(series.median(), 4),
+                "iqr":      round(series.quantile(0.75) - series.quantile(0.25), 4),
+                "min":      round(series.min(), 4),
+                "max":      round(series.max(), 4),
+            })
+    return pd.DataFrame(records)
+
+
+def python_workers_comparison(df: pd.DataFrame) -> pd.DataFrame:
+    """Side-by-side rps / ram_peak / rps_per_mb median for python vs python-1w.
+
+    Used as the appendix table. Returns an empty DataFrame if either
+    language is missing from the dataset.
+    """
+    langs_present = set(df["language"].unique())
+    if not {"python", "python-1w"}.issubset(langs_present):
+        return pd.DataFrame()
+    records = []
+    for ep in sorted(df["endpoint"].unique()):
+        for lang in ("python", "python-1w"):
+            sub = df[(df["language"] == lang) & (df["endpoint"] == ep)]
+            if sub.empty:
+                continue
+            records.append({
+                "endpoint":         ep,
+                "language":         lang,
+                "n":                len(sub),
+                "rps_median":       round(sub["rps"].median(), 2),
+                "ram_peak_median":  round(sub["ram_peak_mb"].median(), 2),
+                "ram_idle_median":  round(sub["ram_idle_mb"].median(), 2),
+                "rps_per_mb_median": round(sub["rps_per_mb"].median(), 4),
+                "pss_peak_kb_median": round(sub["pss_peak_kb"].median(), 1)
+                                     if "pss_peak_kb" in sub.columns and sub["pss_peak_kb"].notna().any()
+                                     else float("nan"),
+            })
+    return pd.DataFrame(records)
+
+
+def cold_cache_startup_comparison(df: pd.DataFrame) -> pd.DataFrame:
+    """Compare startup_s under warm vs cold page cache, when both are present.
+
+    Returns an empty DataFrame if no cold-cache rows exist.
+    """
+    if df["cold_cache"].nunique() < 2:
+        return pd.DataFrame()
+    records = []
+    for lang in sorted(df["language"].unique()):
+        for flag in ("false", "true"):
+            sub = df[(df["language"] == lang) & (df["cold_cache"] == flag)]
+            if sub.empty:
+                continue
+            series = sub["startup_s"].dropna()
+            if series.empty:
+                continue
+            records.append({
+                "language":      lang,
+                "cold_cache":    flag,
+                "n":             len(series),
+                "startup_median": round(series.median(), 4),
+                "startup_p95":    round(series.quantile(0.95), 4),
+                "startup_max":    round(series.max(), 4),
+            })
+    return pd.DataFrame(records)
+
+
+# ---------------------------------------------------------------------------
 # Plots
 # ---------------------------------------------------------------------------
 
@@ -726,15 +897,26 @@ def main() -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
 
     print(f"Loading data from {csv_path} ...")
-    df = load_data(csv_path)
+    df_raw = load_data(csv_path)
 
-    if df.empty:
+    if df_raw.empty:
         print("[ERROR] No measured rows found. Are all rows warmup?", file=sys.stderr)
         sys.exit(1)
 
+    # Slice the canonical RQ1-RQ4 dataset: c=30, warm cache, primary languages only.
+    # Appendix / sweep / mixed / python-1w analyses use df_raw separately below.
+    df = filter_primary(df_raw, connections=30, cold_cache=False)
+    if df.empty:
+        print("[WARN] Primary slice (c=30, warm cache, 5 main languages) is empty; "
+              "falling back to full dataset.", file=sys.stderr)
+        df = df_raw[df_raw["language"].isin(LANGUAGES)].copy()
+
     n_langs = df["language"].nunique()
     langs_found = sorted(df["language"].unique())
-    print(f"  {len(df)} measured rows | {n_langs} languages: {langs_found}")
+    print(f"  primary slice: {len(df)} measured rows | {n_langs} languages: {langs_found}")
+    print(f"  full dataset:  {len(df_raw)} measured rows "
+          f"(connection levels: {sorted(df_raw['connections'].unique())}, "
+          f"cold_cache: {sorted(df_raw['cold_cache'].unique())})")
 
     # ------------------------------------------------------------------
     # Descriptive statistics
@@ -910,6 +1092,50 @@ def main() -> None:
     if "energy_per_req_mj" in df.columns and (df["energy_per_req_mj"] > 0).any():
         dunn_energy = dunn.get("energy_per_req_mj") if _HAS_POSTHOCS else None
         plot_box(df, "energy_per_req_mj", output_dir, dunn_df=dunn_energy)
+
+    # ------------------------------------------------------------------
+    # Concurrency sweep (Phase 2 of May 2026 re-collection)
+    # ------------------------------------------------------------------
+    sweep_df = concurrency_sweep_summary(df_raw[df_raw["language"].isin(LANGUAGES)])
+    if not sweep_df.empty:
+        _separator("Concurrency sweep summary (saturation analysis)")
+        _print_df(sweep_df)
+        sweep_df.to_csv(output_dir / "concurrency_sweep.csv", index=False)
+    else:
+        print("\n[NOTE] No concurrency sweep data present (only c=30 in dataset).")
+
+    # ------------------------------------------------------------------
+    # Mixed-workload endpoint (empirical counterpart to weighted aggregate)
+    # ------------------------------------------------------------------
+    mixed_df = mixed_workload_summary(df_raw[df_raw["language"].isin(LANGUAGES)])
+    if not mixed_df.empty:
+        _separator("Mixed-workload endpoint summary")
+        _print_df(mixed_df)
+        mixed_df.to_csv(output_dir / "mixed_workload_summary.csv", index=False)
+    else:
+        print("\n[NOTE] No `mixed` endpoint rows found.")
+
+    # ------------------------------------------------------------------
+    # Python multi-worker vs single-worker (appendix)
+    # ------------------------------------------------------------------
+    py_df = python_workers_comparison(df_raw[df_raw["connections"] == 30])
+    if not py_df.empty:
+        _separator("Appendix: Python 4-worker vs 1-worker (python vs python-1w)")
+        _print_df(py_df)
+        py_df.to_csv(output_dir / "python_workers_comparison.csv", index=False)
+    else:
+        print("\n[NOTE] python-1w data missing; appendix table skipped.")
+
+    # ------------------------------------------------------------------
+    # Cold-cache vs warm-cache startup sensitivity
+    # ------------------------------------------------------------------
+    cold_df = cold_cache_startup_comparison(df_raw[df_raw["language"].isin(LANGUAGES)])
+    if not cold_df.empty:
+        _separator("Cold-cache vs warm-cache startup_s")
+        _print_df(cold_df)
+        cold_df.to_csv(output_dir / "cold_cache_startup.csv", index=False)
+    else:
+        print("\n[NOTE] No cold_cache=true rows found; sensitivity skipped.")
 
     print(f"\nAll outputs written to {output_dir}/")
 

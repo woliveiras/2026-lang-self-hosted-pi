@@ -7,6 +7,11 @@ using Microsoft.Data.Sqlite;
 var port   = Environment.GetEnvironmentVariable("PORT")    ?? "8080";
 var dbPath = Environment.GetEnvironmentVariable("DB_PATH") ?? "../../data/benchmark.db";
 
+// Heap profiling: enabled only when PROFILE_HEAP=1. Off by default so the
+// MapGet hot path is untouched in normal benchmark runs.
+var heapProfileEnabled = Environment.GetEnvironmentVariable("PROFILE_HEAP") == "1";
+var heapProfileDir = Environment.GetEnvironmentVariable("HEAP_PROFILE_DIR") ?? "/tmp";
+
 // ── Database setup ─────────────────────────────────────────────────────────
 // Run schema init once at startup with a dedicated connection, then close it.
 // Each request opens its own connection — SqliteConnection is not thread-safe.
@@ -114,10 +119,46 @@ app.MapPut("/items/{id:long}", async (long id, HttpRequest request) =>
         AppJsonContext.Default.Item);
 });
 
+// GET /debug/heap — dump GC memory info (only when PROFILE_HEAP=1).
+// Uses GC.GetGCMemoryInfo() which is AOT-safe and requires no extra packages.
+if (heapProfileEnabled)
+{
+    app.MapGet("/debug/heap", () =>
+    {
+        var ts = DateTime.UtcNow.ToString("yyyyMMddTHHmmssZ");
+        var path = System.IO.Path.Combine(heapProfileDir,
+            $"dotnet-{Environment.ProcessId}-{ts}.json");
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+        var info = GC.GetGCMemoryInfo();
+        var dump = new GcHeapDump(
+            Language: "dotnet",
+            Pid: Environment.ProcessId,
+            TotalCommittedBytes: info.TotalCommittedBytes,
+            HeapSizeBytes: info.HeapSizeBytes,
+            FragmentedBytes: info.FragmentedBytes,
+            HighMemoryLoadThresholdBytes: info.HighMemoryLoadThresholdBytes,
+            MemoryLoadBytes: info.MemoryLoadBytes,
+            TotalAvailableMemoryBytes: info.TotalAvailableMemoryBytes,
+            PauseTimePercentage: info.PauseTimePercentage,
+            FinalizationPendingCount: info.FinalizationPendingCount,
+            Generation: info.Generation,
+            PinnedObjectsCount: info.PinnedObjectsCount,
+            Compacted: info.Compacted,
+            Concurrent: info.Concurrent,
+            TotalAllocatedBytes: GC.GetTotalAllocatedBytes(precise: false),
+            CollectionCounts: new long[] { GC.CollectionCount(0), GC.CollectionCount(1), GC.CollectionCount(2) }
+        );
+        var json = JsonSerializer.Serialize(dump, AppJsonContext.Default.GcHeapDump);
+        System.IO.File.WriteAllText(path, json);
+        return Results.Json(new HeapResult(path, "dotnet"), AppJsonContext.Default.HeapResult);
+    });
+    Console.WriteLine($"heap profiling enabled (dir={heapProfileDir})");
+}
+
 app.Run();
 
 // ── Helpers ────────────────────────────────────────────────────────────────
-
 static SqliteConnection OpenDb(string path)
 {
     var conn = new SqliteConnection($"Data Source={path}");
@@ -166,10 +207,36 @@ record CreateItemRequest(
     [property: JsonPropertyName("name")] string? Name
 );
 
+record HeapResult(
+    [property: JsonPropertyName("path")]     string Path,
+    [property: JsonPropertyName("language")] string Language
+);
+
+record GcHeapDump(
+    [property: JsonPropertyName("language")]                     string Language,
+    [property: JsonPropertyName("pid")]                          int    Pid,
+    [property: JsonPropertyName("total_committed_bytes")]        long   TotalCommittedBytes,
+    [property: JsonPropertyName("heap_size_bytes")]              long   HeapSizeBytes,
+    [property: JsonPropertyName("fragmented_bytes")]             long   FragmentedBytes,
+    [property: JsonPropertyName("high_memory_load_threshold")]   long   HighMemoryLoadThresholdBytes,
+    [property: JsonPropertyName("memory_load_bytes")]            long   MemoryLoadBytes,
+    [property: JsonPropertyName("total_available_memory_bytes")] long   TotalAvailableMemoryBytes,
+    [property: JsonPropertyName("pause_time_percentage")]        double PauseTimePercentage,
+    [property: JsonPropertyName("finalization_pending_count")]   long   FinalizationPendingCount,
+    [property: JsonPropertyName("generation")]                   int    Generation,
+    [property: JsonPropertyName("pinned_objects_count")]         long   PinnedObjectsCount,
+    [property: JsonPropertyName("compacted")]                    bool   Compacted,
+    [property: JsonPropertyName("concurrent")]                   bool   Concurrent,
+    [property: JsonPropertyName("total_allocated_bytes")]        long   TotalAllocatedBytes,
+    [property: JsonPropertyName("collection_counts_gen0_gen1_gen2")] long[] CollectionCounts
+);
+
 // ── JSON source generation for AOT compatibility ───────────────────────────
 
 [JsonSerializable(typeof(Item))]
 [JsonSerializable(typeof(List<Item>))]
 [JsonSerializable(typeof(ErrorBody))]
 [JsonSerializable(typeof(CreateItemRequest))]
+[JsonSerializable(typeof(HeapResult))]
+[JsonSerializable(typeof(GcHeapDump))]
 internal partial class AppJsonContext : JsonSerializerContext { }

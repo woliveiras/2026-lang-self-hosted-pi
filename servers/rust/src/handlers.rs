@@ -174,3 +174,48 @@ pub async fn update_item(
         Err(_) => error_response(StatusCode::INTERNAL_SERVER_ERROR, "update failed").into_response(),
     }
 }
+
+// GET /debug/heap — Rust has no stdlib heap profiler, so we dump the
+// allocator-relevant fields of /proc/self/status as JSON. Reviewers wanting
+// allocator-level detail must rebuild with a profiling allocator (e.g. dhat
+// or jemalloc-ctl); that would change every benchmark number and is therefore
+// not enabled in measured runs.
+pub async fn debug_heap() -> impl IntoResponse {
+    let dir = std::env::var("HEAP_PROFILE_DIR").unwrap_or_else(|_| "/tmp".to_string());
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let path = format!("{}/rust-{}-{}.json", dir, pid, ts);
+
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let mut map = serde_json::Map::new();
+    map.insert("language".into(), serde_json::Value::from("rust"));
+    map.insert("pid".into(), serde_json::Value::from(pid));
+    for line in status.lines() {
+        if let Some((key, value)) = line.split_once(':') {
+            let key = key.trim();
+            // Keep memory/threads-related fields.
+            if matches!(
+                key,
+                "VmPeak" | "VmSize" | "VmLck" | "VmPin" | "VmHWM" | "VmRSS"
+                | "RssAnon" | "RssFile" | "RssShmem" | "VmData" | "VmStk"
+                | "VmExe" | "VmLib" | "VmPTE" | "VmSwap" | "Threads"
+            ) {
+                map.insert(key.to_string(), serde_json::Value::from(value.trim()));
+            }
+        }
+    }
+    let dump = serde_json::Value::Object(map);
+    if let Ok(text) = serde_json::to_string_pretty(&dump) {
+        let _ = std::fs::write(&path, text);
+    }
+
+    #[derive(Serialize)]
+    struct HeapResult<'a> {
+        path: &'a str,
+        language: &'a str,
+    }
+    (StatusCode::OK, Json(HeapResult { path: &path, language: "rust" })).into_response()
+}

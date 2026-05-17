@@ -2,11 +2,16 @@ import Fastify from 'fastify'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'url'
 import path from 'path'
+import { writeHeapSnapshot } from 'node:v8'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 const PORT = parseInt(process.env.PORT ?? '8080', 10)
 const DB_PATH = process.env.DB_PATH ?? path.join(__dirname, '../../data/benchmark.db')
+
+// Heap profiling (PROFILE_HEAP=1). Off by default so the hot path is untouched.
+const HEAP_PROFILE_ENABLED = process.env.PROFILE_HEAP === '1'
+const HEAP_PROFILE_DIR = process.env.HEAP_PROFILE_DIR ?? '/tmp'
 
 const db = new DatabaseSync(DB_PATH)
 
@@ -62,6 +67,18 @@ fastify.put('/items/:id', async (req, reply) => {
   const row = db.prepare('SELECT id, name, created_at FROM items WHERE id = ?').get(id)
   return row
 })
+
+// GET /debug/heap — V8 heap snapshot dump (only when PROFILE_HEAP=1).
+if (HEAP_PROFILE_ENABLED) {
+  fastify.get('/debug/heap', async (req, reply) => {
+    const ts = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z')
+    const filePath = path.join(HEAP_PROFILE_DIR, `nodejs-${process.pid}-${ts}.heapsnapshot`)
+    // writeHeapSnapshot dumps a standard V8 .heapsnapshot file usable by Chrome DevTools.
+    writeHeapSnapshot(filePath)
+    return { path: filePath, language: 'nodejs' }
+  })
+  console.log(`heap profiling enabled (dir=${HEAP_PROFILE_DIR})`)
+}
 
 await fastify.listen({ port: PORT, host: '0.0.0.0' })
 console.log(`listening on 0.0.0.0:${PORT}`)

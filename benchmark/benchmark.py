@@ -37,6 +37,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,6 +87,7 @@ COOLDOWN_POLL_S = 5.0
 COOLDOWN_MAX_S = 300.0         # Abort cooldown wait after 5 min (ambient drift)
 SERVER_LOG_DIR = Path(tempfile.gettempdir()) / "bench-server-logs"
 HEAP_SNAPSHOT_DIR = DATA_DIR / "heap-snapshots"  # per-run memory time series (JSON)
+HEAP_PROFILE_DIR = DATA_DIR / "heap-profiles"    # native heap dumps (pprof/tracemalloc/heapsnapshot/json)
 CPU_GOVERNOR_PATH = Path("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
 PI_MODEL_PATH = Path("/proc/device-tree/model")
 DROP_CACHES_PATH = Path("/proc/sys/vm/drop_caches")
@@ -1331,6 +1333,73 @@ def build_run_plan(
     return plan
 
 
+def run_heap_profile_phase(args: argparse.Namespace) -> None:
+    """
+    Dedicated heap-profiling phase. NOT part of the measured RPS/RAM CSV.
+
+    For each requested language:
+      1. Start the server with PROFILE_HEAP=1 and HEAP_PROFILE_DIR=data/heap-profiles
+         (so each server writes its native heap artifact to a predictable place).
+      2. Drive a short workload against the `mixed` endpoint with wrk so the
+         server has actually allocated through the steady-state paths.
+      3. Hit GET /debug/heap to trigger the dump.
+      4. Stop the server.
+
+    Artifacts:
+      Go:      go-<pid>-<ts>.pprof          (go tool pprof)
+      Python:  python-<pid>-<ts>.tracemalloc (tracemalloc.Snapshot.load)
+      Node.js: nodejs-<pid>-<ts>.heapsnapshot (Chrome DevTools)
+      .NET:    dotnet-<pid>-<ts>.json        (GC.GetGCMemoryInfo dump)
+      Rust:    rust-<pid>-<ts>.json          (/proc/self/status memory fields)
+
+    Rust caveat: stdlib has no heap profiler. The JSON dump only contains
+    process-level memory counters identical to what the harness already
+    collects. Reviewers wanting allocator-level detail must rebuild Rust
+    with jemalloc-ctl or dhat, which changes every benchmark number and
+    therefore cannot be enabled in measured runs.
+    """
+    HEAP_PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+    languages: list[str] = [l.strip() for l in args.languages.split(",") if l.strip()]
+    configs = _server_configs(args.port)
+
+    for lang in languages:
+        if lang not in configs:
+            print(f"[heap-profile] skip unknown language {lang!r}", flush=True)
+            continue
+        cfg = dict(configs[lang])
+        cfg_env = dict(cfg.get("env", {}))
+        cfg_env["PROFILE_HEAP"] = "1"
+        cfg_env["HEAP_PROFILE_DIR"] = str(HEAP_PROFILE_DIR)
+        cfg["env"] = cfg_env
+
+        print(f"\n[heap-profile] starting {lang} with PROFILE_HEAP=1", flush=True)
+        try:
+            proc, _startup_s, log_path = start_server(cfg, lang, args.port)
+        except SystemExit:
+            print(f"[heap-profile] {lang}: server failed to start (see {log_path if 'log_path' in locals() else 'logs'})", flush=True)
+            continue
+
+        try:
+            # Quick warmup with the mixed workload so allocations look realistic.
+            try:
+                run_wrk(args.port, endpoint="mixed", connections=args.connections)
+            except Exception as exc:
+                print(f"[heap-profile] {lang}: warmup wrk failed: {exc}", flush=True)
+
+            # Trigger the heap dump on the server.
+            url = f"http://127.0.0.1:{args.port}/debug/heap"
+            try:
+                with urllib.request.urlopen(url, timeout=120) as resp:
+                    body = resp.read().decode("utf-8", errors="replace")
+                print(f"[heap-profile] {lang}: {body}", flush=True)
+            except Exception as exc:
+                print(f"[heap-profile] {lang}: /debug/heap request failed: {exc}", flush=True)
+        finally:
+            stop_server(proc)
+
+    print(f"\n[heap-profile] done. Artifacts in {HEAP_PROFILE_DIR}", flush=True)
+
+
 def run_all(args: argparse.Namespace) -> None:
     if args.output:
         output_csv = Path(args.output)
@@ -1490,6 +1559,15 @@ def parse_args() -> argparse.Namespace:
                         help="For each measured run, write a per-sample memory time series "
                              "(RSS, Pss, VmData, CPU) to data/heap-snapshots/<run-id>.json. "
                              "Per-run path stored in `heap_snapshot_path` CSV column.")
+    parser.add_argument("--heap-profile", action="store_true",
+                        help="Run a dedicated heap-profile phase using each server's official "
+                             "profiler (go pprof, tracemalloc, v8 heapsnapshot, GC.GetGCMemoryInfo, "
+                             "and /proc/self/status for Rust). Artifacts are written to "
+                             "data/heap-profiles/. Not appended to the CSV. When combined with the "
+                             "measured run, this phase runs after all measurements.")
+    parser.add_argument("--heap-profile-only", action="store_true",
+                        help="Run only the heap-profile phase; skip the measured RPS/RAM runs. "
+                             "Implies --heap-profile.")
     parser.add_argument("--remote-wrk", choices=["wait"],
                         help="Offload wrk to a remote machine. "
                              "'wait': Pi writes /tmp/bench_wrk_request.json and waits "
@@ -1507,4 +1585,8 @@ if __name__ == "__main__":
         print(f"[info] Remote wrk mode: {_REMOTE_WRK_MODE} "
               f"(request={_WRK_REQUEST_FILE}, result={_WRK_RESULT_FILE})", flush=True)
 
-    run_all(args)
+    if not args.heap_profile_only:
+        run_all(args)
+
+    if args.heap_profile or args.heap_profile_only:
+        run_heap_profile_phase(args)

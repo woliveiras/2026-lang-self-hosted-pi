@@ -14,10 +14,18 @@ async fn main() {
 
     let pool = db::create_pool().await;
 
-    let app = Router::new()
+    let mut app = Router::new()
         .route("/items", get(handlers::list_items).post(handlers::create_item))
-        .route("/items/{id}", get(handlers::get_item).put(handlers::update_item).delete(handlers::delete_item))
-        .with_state(pool);
+        .route("/items/{id}", get(handlers::get_item).put(handlers::update_item).delete(handlers::delete_item));
+
+    // Heap profiling endpoint: only registered when PROFILE_HEAP=1 so the
+    // default benchmark routing table is unchanged.
+    if env::var("PROFILE_HEAP").ok().as_deref() == Some("1") {
+        app = app.route("/debug/heap", get(handlers::debug_heap));
+        eprintln!("heap profiling enabled");
+    }
+
+    let app = app.with_state(pool);
 
     eprintln!("listening on {}", addr);
     let listener = tokio::net::TcpListener::bind(&addr)
