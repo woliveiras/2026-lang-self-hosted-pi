@@ -1157,7 +1157,12 @@ def build_run_plan(
 
 
 def run_all(args: argparse.Namespace) -> None:
-    output_csv = Path(args.output)
+    if args.output:
+        output_csv = Path(args.output)
+    else:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        output_csv = DATA_DIR / f"benchmarks_{ts}.csv"
+        print(f"[info] No --output given; writing to {output_csv}", flush=True)
     languages: list[str] = [l.strip() for l in args.languages.split(",") if l.strip()]
     endpoints: list[str] = [e.strip() for e in args.endpoints.split(",") if e.strip()]
     configs = _server_configs(args.port)
@@ -1251,8 +1256,9 @@ def parse_args() -> argparse.Namespace:
                         help="Number of warmup runs to discard (default: 3)")
     parser.add_argument("--port", type=int, default=8080,
                         help="Port servers listen on (default: 8080)")
-    parser.add_argument("--output", default=str(DATA_DIR / "benchmarks.csv"),
-                        help="Output CSV path (default: data/benchmarks.csv)")
+    parser.add_argument("--output", default=None,
+                        help="Output CSV path. Default: data/benchmarks_<UTC-timestamp>.csv "
+                             "(timestamped to avoid overwriting prior runs).")
     parser.add_argument("--languages",
                         default=",".join(ALL_LANGUAGES),
                         help=f"Comma-separated languages to run (default: {','.join(ALL_LANGUAGES)}). "
