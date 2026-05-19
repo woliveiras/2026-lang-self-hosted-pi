@@ -56,6 +56,7 @@ echo "RUNS=$RUNS  SWEEP=$SWEEP  COLD_CACHE=${COLD_CACHE:-0}"
 echo "SKIP_PHASE1=${SKIP_PHASE1:-0}  SKIP_PHASE2=${SKIP_PHASE2:-0}  SKIP_PHASE3=${SKIP_PHASE3:-0}"
 echo "LANGUAGES=$LANGUAGES"
 echo "ENDPOINTS=$ENDPOINTS"
+echo "Cooldown: target=${BENCH_COOLDOWN_TARGET_C:-65}°C delta=${BENCH_THERMAL_DELTA_C:-15}°C max_wait=${BENCH_COOLDOWN_MAX_S:-60}s"
 echo
 
 # Sanity: we do NOT need wrk on the Pi (the Mac runs it). Warn if user has

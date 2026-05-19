@@ -82,9 +82,22 @@ RAM_POLL_INTERVAL_S = 0.1      # RF6: poll every 100 ms
 CPU_POLL_INTERVAL_S = 0.1      # RF7
 IDLE_SETTLE_S = 2.0            # Wait after readiness before sampling idle RSS (RQ1: ram_idle_mb)
 THERMAL_ZONE = Path("/sys/class/thermal/thermal_zone0/temp")
-THERMAL_DELTA_C = 5.0
-COOLDOWN_POLL_S = 5.0
-COOLDOWN_MAX_S = 300.0         # Abort cooldown wait after 5 min (ambient drift)
+# Cooldown is for throttling avoidance, not for returning to a cold idle.
+# Pi 5 starts soft-throttling near 80°C; staying below ~70°C leaves a wide
+# safety margin. Defaults tuned for a heat-soaked Pi with passive cooling.
+# Override via env vars when the chassis has better airflow or worse ambient.
+#   BENCH_COOLDOWN_TARGET_C   absolute ceiling in °C (default 65). Takes
+#                             precedence over BENCH_THERMAL_DELTA_C when set.
+#   BENCH_THERMAL_DELTA_C     fallback delta added to startup baseline °C
+#                             when no absolute target is given (default 15).
+#   BENCH_COOLDOWN_MAX_S      max seconds to wait per run before giving up
+#                             and proceeding anyway (default 60).
+#   BENCH_COOLDOWN_POLL_S     temperature poll interval during wait (default 5).
+THERMAL_DELTA_C = float(os.environ.get("BENCH_THERMAL_DELTA_C", "15"))
+COOLDOWN_TARGET_C = float(os.environ["BENCH_COOLDOWN_TARGET_C"]) \
+    if "BENCH_COOLDOWN_TARGET_C" in os.environ else 65.0
+COOLDOWN_POLL_S = float(os.environ.get("BENCH_COOLDOWN_POLL_S", "5"))
+COOLDOWN_MAX_S = float(os.environ.get("BENCH_COOLDOWN_MAX_S", "60"))
 SERVER_LOG_DIR = Path(
     os.environ.get("BENCH_SERVER_LOG_DIR")
     or (DATA_DIR / "bench-server-logs")
@@ -895,14 +908,25 @@ def _wait_db_unlocked(timeout_s: float = 5.0) -> None:
 # ---------------------------------------------------------------------------
 
 def thermal_cooldown(baseline_c: float) -> None:
-    """Block until temperature drops to within THERMAL_DELTA_C of baseline.
+    """Block until CPU temperature drops below an absolute or relative ceiling.
 
-    Bounded by COOLDOWN_MAX_S to prevent indefinite stalls if ambient
-    temperature drifts upward over a long session.
+    Threshold resolution (in order):
+      1. COOLDOWN_TARGET_C if explicitly set (absolute °C ceiling).
+      2. Otherwise baseline_c + THERMAL_DELTA_C (delta over startup baseline).
+
+    The intent is to avoid soft-throttling (Pi 5 starts near 80°C), NOT to
+    return to a cold idle. Once the chassis is heat-soaked it will never go
+    back to the startup baseline, so a strict baseline+small-delta target
+    just burns COOLDOWN_MAX_S on every run. Use an absolute target (e.g. 65°C)
+    when the Pi is in a warm environment.
+
+    Bounded by COOLDOWN_MAX_S to prevent indefinite stalls.
     """
     if not IS_LINUX:
         return
-    threshold = baseline_c + THERMAL_DELTA_C
+    relative_threshold = baseline_c + THERMAL_DELTA_C
+    threshold = max(COOLDOWN_TARGET_C, relative_threshold) \
+        if COOLDOWN_TARGET_C > 0 else relative_threshold
     deadline = time.monotonic() + COOLDOWN_MAX_S
     while time.monotonic() < deadline:
         current = get_temperature_c()
