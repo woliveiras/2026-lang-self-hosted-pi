@@ -15,8 +15,8 @@
 # Prerequisites on the Mac:
 #   - wrk installed:        brew install wrk
 #   - SSH key-based access to the Pi without a password prompt, e.g.:
-#       ssh-copy-id chinelo@192.168.1.158
-#       ssh chinelo@192.168.1.158 echo ok   # must print "ok" with no prompt
+#       ssh-copy-id chinelo@192.168.68.171
+#       ssh chinelo@192.168.68.171 echo ok   # must print "ok" with no prompt
 #   - This repo checked out (the script uses ./benchmark/*.lua and
 #     ./benchmark/wrk_runner.py).
 #
@@ -24,15 +24,15 @@
 #   bash scripts/run_on_mac.sh
 #
 # Env toggles:
-#   PI_HOST=chinelo@192.168.1.158   SSH target (default below)
-#   PI_IP=192.168.1.158             IP the Mac uses to reach the Pi for wrk
+#   PI_HOST=chinelo@192.168.68.171   SSH target (default below)
+#   PI_IP=192.168.68.171             IP the Mac uses to reach the Pi for wrk
 
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-PI_HOST="${PI_HOST:-chinelo@192.168.1.158}"
-PI_IP="${PI_IP:-192.168.1.158}"
+PI_HOST="${PI_HOST:-chinelo@192.168.68.171}"
+PI_IP="${PI_IP:-192.168.68.171}"
 
 LUA_DIR="$(pwd)/benchmark"
 
