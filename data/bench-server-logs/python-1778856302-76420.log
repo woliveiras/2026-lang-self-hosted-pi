@@ -1,0 +1,15 @@
+[INFO] Starting granian (main PID: 1152660)
+[INFO] Listening at: http://0.0.0.0:8080
+[INFO] Spawning worker-1 with PID: 1152661
+[INFO] Spawning worker-2 with PID: 1152663
+[INFO] Spawning worker-3 with PID: 1152665
+[INFO] Spawning worker-4 with PID: 1152667
+[INFO] Started worker-1
+[INFO] Started worker-4
+[INFO] Started worker-2
+[INFO] Started worker-3
+[INFO] Shutting down granian
+[INFO] Stopping worker-2
+[INFO] Stopping worker-3
+[INFO] Stopping worker-1
+[INFO] Stopping worker-4

@@ -22,12 +22,5 @@ __pycache__/
 # Node
 servers/nodejs/node_modules/
 
-# Data (generated at runtime)
-data/*.csv
-data/*.db
-benchmark.db-shm
-benchmark.db-wal
-bench-server-logs/
-
 # OS
 .DS_Store
