@@ -1,0 +1,12 @@
+metric,H,p_value,significant,epsilon_sq
+rps,133.1456,0.0,True,0.5271
+ram_peak_mb,239.1188,0.0,True,0.9597
+ram_idle_mb,239.4009,0.0,True,0.9608
+startup_s,233.0489,0.0,True,0.9349
+rps_per_mb,239.0438,0.0,True,0.9594
+p50_ms,137.2797,0.0,True,0.544
+p99_ms,132.4046,0.0,True,0.5241
+avg_power_w,184.9372,0.0,True,0.7385
+energy_per_req_mj,165.3902,0.0,True,0.6587
+pss_peak_kb,239.0797,0.0,True,0.9595
+vm_data_peak_kb,239.6414,0.0,True,0.9618

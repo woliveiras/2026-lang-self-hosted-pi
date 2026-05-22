@@ -1,0 +1,9 @@
+endpoint,metric,H,p_value,significant,eta_sq
+get_one,rps,133.1456,0.0,True,0.5271
+get_one,rps_per_mb,239.0438,0.0,True,0.9594
+get_one,p99_ms,132.4046,0.0,True,0.5241
+get_one,ram_peak_mb,239.1188,0.0,True,0.9597
+get_one,energy_per_req_mj,165.3902,0.0,True,0.6587
+get_one,avg_power_w,184.9372,0.0,True,0.7385
+get_one,pss_peak_kb,239.0797,0.0,True,0.9595
+get_one,vm_data_peak_kb,239.6414,0.0,True,0.9618

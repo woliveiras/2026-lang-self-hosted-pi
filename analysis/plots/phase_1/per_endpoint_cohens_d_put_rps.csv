@@ -1,0 +1,11 @@
+lang_a,lang_b,cohens_d,magnitude
+go,rust,1.6319,large
+go,python,19.1522,large
+go,nodejs,1.3433,large
+go,dotnet,0.0482,negligible
+rust,python,16.428,large
+rust,nodejs,0.4247,small
+rust,dotnet,1.2049,large
+python,nodejs,18.5295,large
+python,dotnet,14.2737,large
+nodejs,dotnet,0.9391,large
