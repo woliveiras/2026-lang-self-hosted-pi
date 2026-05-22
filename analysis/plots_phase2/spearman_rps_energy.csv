@@ -1,6 +1,0 @@
-language,spearman_r,p_value,significant
-go,-0.7229,0.0,True
-rust,-0.6355,0.0,True
-python,-0.9036,0.0,True
-nodejs,-0.5291,0.0001,True
-dotnet,-0.5178,0.0001,True
