@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Run the Python session for the paper (Granian 4 workers + 1 worker appendix).
+# Run the Python multi-worker comparison (Granian 4 workers + 1 worker appendix).
 #
-# Designed to be invoked on the Raspberry Pi 5 host (chinelo@192.168.1.158).
+# Designed to be invoked on the Raspberry Pi 5 host.
 # Re-runs ONLY the python servers (multi-worker `python` and single-worker
 # `python-1w`). All other languages (go, rust, nodejs, dotnet) keep their
 # existing results from data/benchmarks_merged.csv.

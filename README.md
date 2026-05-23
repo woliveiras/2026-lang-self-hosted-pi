@@ -1,8 +1,29 @@
-# Language Runtime Efficiency on Self-Hosted ARM Hardware
+# Throughput per Megabyte: A Pilot Benchmark of Language-Stack Efficiency for Self-Hosted HTTP Services on a Raspberry Pi 5
 
 A reproducible benchmark study comparing Go, Rust, Python, Node.js, and .NET on a
 Raspberry Pi 5 (ARM64), measuring throughput, latency, RAM footprint, startup time,
 binary size, and energy consumption across a shared CRUD HTTP API backed by SQLite.
+
+This repository contains the server implementations, benchmark harness, analysis scripts, and reproducibility documentation needed to inspect or rerun the experiment. The preprint is being prepared for arXiv and will be linked here when it is public.
+
+In some examples here I used Mac-specific commands (e.g. `brew`, `wrk` on the load generator) for convenience, but the core benchmark protocol is designed to be portable to any Linux host and load generator that can run `wrk` and coordinate with the Pi over SSH.
+
+## What is being compared
+
+All stacks implement the same SQLite-backed HTTP API and are exercised by the same
+benchmark harness.
+
+| Stack | HTTP layer | SQLite layer |
+|---|---|---|
+| Go | `net/http` | `modernc.org/sqlite` |
+| Rust | Axum | sqlx |
+| Python | FastAPI + granian | `sqlite3` |
+| Node.js | Fastify | node:sqlite |
+| .NET | ASP.NET Core Minimal APIs + Kestrel, Native AOT | Microsoft.Data.Sqlite |
+
+The primary efficiency metric is `rps_per_mb`: requests per second divided by peak
+RSS in MB. The harness also records latency percentiles, idle and peak memory, CPU
+usage, startup time, binary size, Pi 5 PMIC power, and energy per request.
 
 ## Research questions
 
@@ -10,69 +31,104 @@ binary size, and energy consumption across a shared CRUD HTTP API backed by SQLi
 - **RQ2** — What is the throughput-to-RAM ratio (req/s per MB) for each runtime?
 - **RQ3** — How do startup time and binary size compare across languages?
 - **RQ4** — Is there a statistically significant difference in energy per request?
+- **RQ5** — How does throughput scale with increasing concurrency (c=30–240), and at what point does each runtime saturate on 4-core ARM64 hardware?
+- **RQ6** — What are the memory allocation dynamics (heap growth, GC behavior, steady-state RSS) under sustained load for each runtime?
 
 ## Repository structure
 
 ```
+Makefile      Build, setup, cleanup, and environment-check targets
+mise.toml     Pinned language runtime versions
 servers/
   go/           Go server (net/http + modernc sqlite)
   rust/         Rust server (Axum + sqlx)
   python/       Python server (FastAPI + granian)
-  nodejs/       Node.js server (Fastify + better-sqlite3)
+  nodejs/       Node.js server (Fastify + node:sqlite)
   dotnet/       .NET 10 server (Minimal APIs + Kestrel, Native AOT)
 benchmark/
   benchmark.py    Benchmark harness (orchestrates all servers, writes CSV)
   setup_db.py     Creates and seeds the SQLite database (1000 rows)
-  wrk_post.lua    wrk Lua script for POST /items
-  wrk_get_list.lua wrk Lua script for GET /items (list)
-  wrk_get_one.lua  wrk Lua script for GET /items/:id (single)
-  wrk_put.lua      wrk Lua script for PUT /items/:id (update)
-  wrk_delete.lua   wrk Lua script for DELETE /items/:id
+  wrk_*.lua      Endpoint and mixed-workload wrk Lua scripts
   wrk_runner.py   Remote load-generator companion (runs on Mac)
 analysis/
-  analyze.py    Statistical analysis + plots (pandas, scipy, matplotlib)
+  analyze.py       Statistical analysis + plots (pandas, scipy, matplotlib)
+  analyze_heap.py  Heap snapshot analysis
+  ci95.py          Confidence interval helper
+  Dockerfile       Reproducible analysis container
+  requirements.txt Analysis dependencies
 data/
-  benchmarks.csv  Collected results (generated, not committed)
-docs/specs/     Spec-driven development specs (0001–0009)
+  benchmarks_*.csv   Collected benchmark outputs
+  bench-server-logs/ Server stderr logs from benchmark runs
+  heap-profiles/     Native heap profile artifacts
+  heap-snapshots/    Per-run memory time-series JSON
+docs/
+  README.md      Full project context
+  specs/         Spec-driven implementation contracts (0001–0009)
+scripts/
+  run_on_mac.sh          Starts the off-Pi wrk load generator
+  run_on_pi.sh           Runs the Pi-side collection protocol
+  run_full_benchmark.sh  Legacy/local full collection wrapper
+  collect_firmware.sh    Captures Pi firmware metadata
 ```
+
+## Quick start
+
+Use the local path first to check that the toolchains, servers, database seed, and
+CSV writing pipeline work. Local numbers are only a smoke test; use the Raspberry Pi
+protocol below for comparable measurements.
+
+```bash
+brew install wrk mise
+mise install
+mise exec -- make check-env
+mise exec -- make build-local
+mise exec -- make setup-db
+mise exec -- python3 benchmark/benchmark.py \
+  --runs 2 \
+  --warmup 0 \
+  --languages go,nodejs \
+  --endpoints post \
+  --no-power
+```
+
+To reproduce the full Raspberry Pi experiment, use the two-machine protocol below:
+the Pi runs the servers and measurement harness, while another load generator
+runs `wrk` over the network.
 
 ---
 
 ## A — Local validation on macOS (pipeline check only)
 
-> Data produced here is **not valid for the paper**. Use this to validate the
-> harness before running on the Raspberry Pi.
+> Data produced here is **not comparable to the Raspberry Pi measurements**. Use this
+> only to validate the build, database seed, server startup, and CSV pipeline.
 
 ### Prerequisites
 
 ```bash
-# 1. wrk (load generator)
-brew install wrk
+# wrk + version manager
+brew install wrk mise
 
-# 2. Rust (if not installed)
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
-
-# 3. All other toolchains via mise
-brew install mise && mise install
+# All language toolchains from mise.toml
+mise install
 ```
 
 ### Run
 
 ```bash
 # Build for native macOS (no cross-compilation)
-make build-local
+mise exec -- make build-local
 
 # Seed the database
-make setup-db
+mise exec -- make setup-db
 
 # Pilot: 2 runs, no warmup, go + nodejs only, POST only (fast)
-python3 benchmark/benchmark.py --runs 2 --warmup 0 --languages go,nodejs --endpoints post
+mise exec -- python3 benchmark/benchmark.py --runs 2 --warmup 0 --languages go,nodejs --endpoints post --no-power
 
-# Check the output
-cat data/benchmarks.csv
+# Check the latest output
+ls -t data/benchmarks_*.csv | head -1
 ```
 
-Expected: CSV file with 2 rows per language per endpoint, all columns populated.
+Expected: a timestamped CSV file in `data/` with 2 rows per language per endpoint.
 RPS and RAM values will differ from Pi results — that is expected.
 
 ---
@@ -93,7 +149,7 @@ RPS and RAM values will differ from Pi results — that is expected.
 | USB-C cable | UGREEN UNO PD100W (20V/5A, 5A e-marked, USB 2.0 data, 0.5m) |
 | Power measurement | Onboard PMIC (DA9091) via `vcgencmd pmic_read_adc` |
 | OS | Raspberry Pi OS Lite 64-bit (Debian-based, headless) |
-| Load generator | `wrk` running on a separate Mac, coordinated with the Pi via SSH (`wrk_runner.py`). This avoids CPU contention between the server and load generator. The Mac sends requests over the local network; documented as a threat to validity in the paper. |
+| Load generator | `wrk` running on a separate Mac, coordinated with the Pi via SSH (`wrk_runner.py`). This avoids CPU contention between the server and load generator. The Mac sends requests over the local network, so network conditions should be kept stable across runs. |
 
 1. Flash Raspberry Pi OS Lite 64-bit (headless) to the NVMe SSD.
 2. Boot, enable SSH, connect to local network.
@@ -162,8 +218,8 @@ profile required by the Pi 5.
 ### Install tools on the Pi
 
 ```bash
-# wrk and tmux (not managed by mise)
-sudo apt update && sudo apt install -y wrk curl tmux
+# curl and tmux (not managed by mise); wrk runs on the Mac in the split-machine protocol
+sudo apt update && sudo apt install -y curl tmux
 
 # mise — manages Go, Rust, Python, Node.js, and .NET versions from mise.toml
 curl https://mise.run | sh
@@ -195,10 +251,10 @@ make setup-db
 ```bash
 # Single language, single endpoint (fast)
 python3 benchmark/benchmark.py --runs 5 --warmup 1 --languages go --endpoints post --remote-wrk wait
-cat data/benchmarks.csv
+ls -t data/benchmarks_*.csv | head -1
 ```
 
-### Full collection — RQ1–RQ4 (with PMIC power sampling)
+### Full collection — RQ1–RQ6
 
 Power consumption is measured natively via the Pi 5's onboard PMIC (DA9091)
 using `vcgencmd pmic_read_adc`, the official Raspberry Pi diagnostic interface.
@@ -207,14 +263,13 @@ No external instrument is required.
 The benchmark exercises 5 HTTP endpoints per language: POST, GET (list),
 GET (single), PUT, and DELETE. Each endpoint uses a dedicated wrk Lua script.
 
-> **Pre-flight:** delete any pre-existing `data/benchmarks.csv` from a previous
-> session before a fresh collection. The harness writes the header only when
-> the file does not exist, so an old file with a different schema would silently
-> drop columns (`extrasaction="ignore"`).
+> **Pre-flight:** remove stale generated files when starting a fresh collection.
+> The harness writes timestamped CSV files, so old outputs are easy to keep by
+> copying them elsewhere first.
 >
 > ```bash
-> rm -f data/benchmarks.csv
-> rm -rf /tmp/bench-server-logs   # clear stale server stderr logs
+> rm -f data/benchmarks_*.csv
+> rm -rf data/bench-server-logs   # clear stale server stderr logs
 > ```
 
 The benchmark uses a split-machine setup: the Pi runs the servers and
@@ -224,20 +279,18 @@ orchestrator (`benchmark.py`), while a Mac runs the load generator
 **On the Mac** (load generator):
 
 ```bash
-python3 benchmark/wrk_runner.py \
-  --pi chinelo@pi.local \
-  --pi-ip pi.local \
-  --lua-dir benchmark/
+PI_HOST=pi-user@pi-hostname.local PI_IP=pi-hostname.local bash scripts/run_on_mac.sh
 ```
 
 **On the Pi** (orchestrator):
 
 ```bash
-python3 benchmark/benchmark.py --runs 30 --warmup 3 --remote-wrk wait
+bash scripts/run_on_pi.sh
 ```
 
-This runs **5 languages x 5 endpoints x 30 measured runs = 750 data points**
-(plus 75 warmup runs discarded).
+The default script collects the full experiment dataset: Go, Rust, Python, Python
+single-worker, Node.js, and .NET across the CRUD endpoints plus a mixed workload,
+with a concurrency sweep and heap artifacts for follow-up analysis.
 
 > **Recommended:** run inside a `tmux` session so the benchmark survives SSH disconnections.
 > ```bash
@@ -246,7 +299,7 @@ This runs **5 languages x 5 endpoints x 30 measured runs = 750 data points**
 > # Ctrl+B, D to detach; tmux attach -t benchmark to resume
 > ```
 
-To benchmark a subset of endpoints:
+For a smaller manual run without the wrapper script:
 
 ```bash
 python3 benchmark/benchmark.py --runs 30 --warmup 3 --endpoints post,get_list --remote-wrk wait
@@ -273,21 +326,22 @@ After the benchmark completes, copy the CSV to your development machine:
 
 ```bash
 # From macOS (replace IP/hostname as needed)
-scp chinelo@pi.local:~/2026-lang-self-hosted-pi/data/benchmarks.csv data/benchmarks.csv
+scp 'pi-user@pi-hostname.local:~/2026-lang-self-hosted-pi/data/benchmarks_*.csv' data/
 ```
 
 Verify integrity:
 
 ```bash
-wc -l data/benchmarks.csv                            # expected: 826 (1 header + 5 langs × 5 endpoints × 33 runs)
-head -1 data/benchmarks.csv | tr ',' '\n' | wc -l    # expected: 24 columns
-awk -F, 'NR>1 && $4=="false" {print $2}' data/benchmarks.csv | sort | uniq -c  # expected: 150 per language (30 runs × 5 endpoints)
+latest_csv="$(ls -t data/benchmarks_*.csv | head -1)"
+wc -l "$latest_csv"
+head -1 "$latest_csv" | tr ',' '\n' | wc -l    # expected: 29 columns for the current harness
+awk -F, 'NR>1 && $5=="false" {print $2}' "$latest_csv" | sort | uniq -c
 ```
 
 Optionally, retrieve server stderr logs (useful if any run was skipped):
 
 ```bash
-scp -r pi@pi.local:/tmp/bench-server-logs ./bench-server-logs
+scp -r pi-user@pi-hostname.local:~/2026-lang-self-hosted-pi/data/bench-server-logs ./bench-server-logs
 ```
 
 ---
@@ -296,13 +350,14 @@ scp -r pi@pi.local:/tmp/bench-server-logs ./bench-server-logs
 
 ```bash
 # Install analysis dependencies
-pip install pandas scipy matplotlib scikit-posthocs
+pip install -r analysis/requirements.txt
 
-# Run analysis (reads data/benchmarks.csv, writes analysis/plots/)
-python3 analysis/analyze.py
+# Run analysis (pass the CSV collected from the Pi)
+latest_csv="$(ls -t data/benchmarks_*.csv | head -1)"
+python3 analysis/analyze.py --csv "$latest_csv"
 
 # Custom CSV path or output directory
-python3 analysis/analyze.py --csv data/benchmarks.csv --output-dir analysis/plots
+python3 analysis/analyze.py --csv "$latest_csv" --output-dir analysis/plots
 ```
 
 Output files in `analysis/plots/`:
@@ -317,12 +372,22 @@ Output files in `analysis/plots/`:
 
 ---
 
-## D — Build the paper (LaTeX)
+## Citation
 
-```bash
-cd ../research/papers/2026-lang-self-hosted-pi
-pdflatex paper.tex && pdflatex paper.tex && open paper.pdf
+The arXiv preprint is coming soon. Until then, cite this repository by URL and commit
+hash for reproducibility.
+
+```text
+William de Oliveira Souza. Throughput per Megabyte: A Pilot Benchmark of Language-Stack Efficiency for Self-Hosted HTTP Services on a Raspberry Pi 5. 2026.
+GitHub repository, 2026. https://github.com/woliveiras/2026-lang-self-hosted-pi
 ```
+
+## License
+
+This repository uses a dual-license model:
+
+- Code, scripts, benchmark harness, and server implementations are licensed under the [MIT License](LICENSE).
+- Documentation, benchmark data, analysis outputs, tables, figures, and other research artifacts are licensed under the [Creative Commons Attribution 4.0 International License (CC BY 4.0)](LICENSE-CC-BY-4.0).
 
 ---
 
@@ -341,34 +406,3 @@ pdflatex paper.tex && pdflatex paper.tex && open paper.pdf
 ## Related
 
 - [docs/specs/README.md](docs/specs/README.md) — Spec index (0001–0009)
-- [research/papers/2026-lang-self-hosted-pi/study_design.md](../research/papers/2026-lang-self-hosted-pi/study_design.md) — Full research plan and methodology
-  dotnet/     .NET server (ASP.NET Core Minimal API, Native AOT)
-benchmark/
-  benchmark.py    Orchestrator harness
-  setup_db.py     DB creation and seeding
-  wrk_post.lua    wrk Lua POST payload
-data/
-  benchmarks.csv  (generated — gitignored)
-  benchmark.db    (generated — gitignored)
-docs/
-  specs/          Spec-driven design documents
-```
-
-## Makefile targets
-
-| Target | Description |
-|---|---|
-| `make build-all` | Build all five servers (linux/arm64) |
-| `make build-go` | Build Go server |
-| `make build-rust` | Build Rust server |
-| `make build-python` | Create Python venv + install deps |
-| `make build-nodejs` | Install Node.js deps via npm ci |
-| `make build-dotnet` | Publish .NET Native AOT binary |
-| `make setup-db` | Create and seed benchmark.db with 1000 rows |
-| `make clean` | Remove all build artifacts and generated data |
-| `make check-env` | Verify all required tools are on PATH |
-
-## Study design
-
-See [research/papers/2026-lang-self-hosted-pi](../research/papers/2026-lang-self-hosted-pi/study_design.md)
-for the full experimental protocol, statistical methods, and threat analysis.

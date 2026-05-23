@@ -7,18 +7,17 @@ this repository. Read it before touching any code.
 
 ## What this project is
 
-This repository contains the **five HTTP server implementations** and the **benchmark
-harness** of an empirical study comparing programming languages on resource-constrained
-edge hardware.
+This repository contains the **HTTP server implementations**, **benchmark harness**,
+analysis scripts, and reproducibility documentation for an empirical study comparing
+programming languages on resource-constrained edge hardware.
 
-The study compares Go, Rust, Python, Node.js, and .NET on a **Raspberry Pi 5 (8 GB RAM,
+The study compares Go, Rust, Python, Node.js, and .NET on a **Raspberry Pi 5 (16 GB RAM,
 arm64)**, running a realistic workload: an HTTP server with CRUD operations on SQLite.
 The goal is to answer, with measured data, which language offers the best balance
 between performance and memory consumption in this context.
 
-The full study (design, research questions, statistical protocol, related work) is
-documented in the separate research repository:
-`woliveiras/research`, file `papers/2026-lang-self-hosted-pi/study_design.md`.
+The repository is now open source. The preprint is being prepared for arXiv and will
+be linked from the root README when it is public.
 
 ---
 
@@ -28,36 +27,41 @@ documented in the separate research repository:
 |---|---|
 | RQ1 | Which language has the lowest RAM footprint at idle and under load? |
 | RQ2 | Which language offers the best balance between throughput and RAM? (metric: `rps_per_mb = rps / ram_peak_mb`) |
-| RQ3 | Which language has the shortest startup time and smallest binary size? |
-| RQ4 | Which language consumes the least energy per request? |
+| RQ3 | Which language has the shortest startup time and smallest deployable artifact? |
+| RQ4 | Which language consumes the least energy per request on the Pi 5? |
+| RQ5 | How does throughput scale with increasing concurrency (c=30–240), and where does each runtime saturate on 4-core ARM64 hardware? |
+| RQ6 | What are the memory allocation dynamics (heap growth, GC behavior, steady-state RSS) under sustained load for each runtime? |
 
 The key study metric is **`rps_per_mb`**: requests per second divided by peak RAM in MB.
 It operationalizes "best balance" in a measurable and falsifiable way.
 
 ---
 
-## Declared hypotheses (pre-registration)
+## Hypotheses evaluated
 
-To avoid confirmation bias, hypotheses are declared before data collection:
+The experiment narrows the original expectations into two testable Go-centered
+hypotheses:
 
-- **H1 (Go)**: Go will have the best `rps_per_mb` by combining high performance with
-  low memory usage and a concurrent low-latency GC (pauses typically below 1 ms).
-- **H2 (Rust)**: Rust will have the lowest RAM footprint and highest raw throughput.
-- **H3 (Python)**: Python will have the lowest throughput and highest RAM usage (lower bound).
-- **H4 (.NET)**: .NET and Node.js will fall between Go/Rust and Python.
+- **H1**: Go has the best throughput-to-RAM ratio among the selected stacks.
+- **H2**: Go has competitive raw throughput and startup time.
+
+The broader early expectation that Go would dominate all resource-efficiency metrics
+was split during study design so the throughput-to-RAM claim could be evaluated
+separately from the weaker competitiveness claim.
 
 ---
 
 ## Language and version matrix
 
-All versions verified against official documentation on 2026-05-07.
+Runtime versions come from `mise.toml`; dependency versions come from each server's
+manifest or lockfile as of 2026-05-23.
 
 | Language | Version | HTTP Framework | SQLite Driver |
 |---|---|---|---|
-| Go | **1.26.2** | `net/http` (stdlib) | `modernc.org/sqlite v1.50.0` (pure Go, no CGo) |
-| Rust | **1.95.0** | Axum **0.8.9** | `sqlx` with `sqlite` feature + `runtime-tokio` |
-| Python | **3.13** | FastAPI **0.136.1** + granian | `sqlite3` (builtin) |
-| Node.js | **24 LTS** | Fastify **5.8.5** | `better-sqlite3` (sync, native addon) |
+| Go | **1.26.2** | `net/http` (stdlib) | `modernc.org/sqlite v1.33.1` (pure Go, no CGo) |
+| Rust | **1.95.0** | Axum **0.8.9** | `sqlx 0.8.6` with `sqlite` feature + `runtime-tokio` |
+| Python | **3.13** | FastAPI **0.115.12** + granian **2.7.4** | `sqlite3` (builtin) |
+| Node.js | **24 LTS** | Fastify **5.8.5** | `node:sqlite` (`DatabaseSync`) |
 | .NET | **10.0 LTS** | ASP.NET Core Minimal APIs + Kestrel (Native AOT) | `Microsoft.Data.Sqlite` 9.x |
 
 ### Why these framework choices?
@@ -65,10 +69,11 @@ All versions verified against official documentation on 2026-05-07.
 - **Go `net/http`**: no external framework — the stdlib is sufficient and eliminates
   performance variables introduced by frameworks.
 - **Rust Axum**: the most widely adopted framework in the async Rust ecosystem in 2026; built on Tokio.
-- **Python FastAPI + granian**: FastAPI is the highest-performance Python framework in the
-  mature ecosystem. `granian` replaces `uvicorn` as the ASGI server — it is implemented in Rust,
-  2-3x faster than uvicorn, and is a drop-in replacement without any application code changes.
-  It is the growing community recommendation for FastAPI in 2026.
+- **Python FastAPI + granian**: FastAPI represents the mature Python API ecosystem.
+  `granian` is a Rust-implemented ASGI server, so the Python result should be interpreted
+  as a FastAPI deployment stack rather than a pure-Python runtime measurement. It is kept
+  because it preserves the ASGI application code and is a drop-in server replacement, but
+  the native server component is a documented threat to construct validity (see paper).
 - **Node.js Fastify**: ~2-3x faster than Express in benchmarks; represents the
   current best practice for Node.js HTTP.
 - **.NET Minimal APIs + Native AOT**: lower overhead than MVC; Kestrel is one of the fastest HTTP
@@ -78,8 +83,15 @@ All versions verified against official documentation on 2026-05-07.
 ### Why `modernc.org/sqlite` instead of `mattn/go-sqlite3`?
 
 `mattn/go-sqlite3` requires CGo, which complicates cross-compilation to `linux/arm64`
-from macOS. `modernc.org/sqlite` is a pure-Go port of SQLite, no CGo, that cross-compiles
-trivially with `CGO_ENABLED=0 GOARCH=arm64 GOOS=linux`.
+from macOS. `modernc.org/sqlite` is a pure-Go transpilation of SQLite's C source (via
+`ccgo`), no CGo, that cross-compiles trivially with `CGO_ENABLED=0 GOARCH=arm64 GOOS=linux`.
+
+**Construct validity note:** the transpiled code does not benefit from the same compiler
+optimisations (vectorisation, inlining) that GCC/Clang apply to native C SQLite. Published
+micro-benchmarks show 10–40% lower throughput than CGo-based `mattn/go-sqlite3` on write
+workloads. All other stacks (Rust, Python, Node.js, .NET) link against natively compiled C
+SQLite, creating an asymmetry on database-bound endpoints. The bias direction is *against*
+Go (understates Go's potential), making H1/H2 conclusions more conservative.
 
 ### Why .NET 10 instead of .NET 8?
 
@@ -95,7 +107,7 @@ Documenting the rejection avoids rework and ensures reproducibility.
 |---|---|---|---|
 | Go | Fiber (fasthttp) | Rejected | 2-3x faster than `net/http` in HTTP-bound benchmarks, but changes the unit of comparison from "language runtime" to "framework choice". The Go hypothesis is about the runtime, not a niche framework. |
 | Rust | actix-web | Rejected | Historically leads TechEmpower rankings in Rust. Rejected because (1) Axum is the current community standard and (2) the workload is SQLite-bound — the bottleneck is disk, not the HTTP layer, making the difference between frameworks marginal. |
-| Python | uvicorn | Replaced by granian | Original choice. Replaced because granian is now the FastAPI community recommendation: implemented in Rust, 2-3x faster under load, drop-in replacement without any application code changes. |
+| Python | uvicorn | Replaced by granian | Original choice. Replaced because granian preserves the FastAPI/ASGI application while representing a high-performance deployment stack. This is not methodologically neutral: because granian is implemented in Rust, the result is interpreted as FastAPI+granian stack performance, not pure-Python HTTP-server performance. Documented as a construct validity threat. |
 | Node.js | hyper-express (µWS) | Rejected | The fastest Node.js HTTP server, via C++ binding to µWebSockets.js. Rejected because it is not idiomatic Node.js — the C++ binding breaks the language-comparison framing. Fastify is the fastest option in pure JS. |
 | .NET | Standard JIT publish | Replaced by Native AOT | Original plan. Replaced because `PublishAot=true` is a native .NET 10 feature, eliminates JIT overhead at runtime, reduces RAM and binary size. `Microsoft.Data.Sqlite` and Minimal APIs are AOT-compatible. |
 
@@ -106,10 +118,10 @@ Documenting the rejection avoids rework and ensures reproducibility.
 | Spec | Value |
 |---|---|
 | Model | Raspberry Pi 5 |
-| RAM | 8 GB |
+| RAM | 16 GB |
 | CPU | Cortex-A76 quad-core 2.4 GHz |
 | Arch | `aarch64` (`linux/arm64`) |
-| Storage | SD card ≥ 32 GB |
+| Storage | NVMe SSD via PCIe adapter |
 | OS | Raspberry Pi OS Lite 64-bit (Debian Bookworm) |
 
 ### Measurement environment setup
@@ -156,21 +168,29 @@ Before any benchmark run:
 │   ├── go/                 # Go: net/http + modernc.org/sqlite
 │   ├── rust/               # Rust: Axum + sqlx
 │   ├── python/             # Python: FastAPI + granian
-│   ├── nodejs/             # Node.js: Fastify + better-sqlite3
+│   ├── nodejs/             # Node.js: Fastify + node:sqlite
 │   └── dotnet/             # .NET 10: ASP.NET Core Minimal APIs (Native AOT)
 ├── benchmark/
 │   ├── benchmark.py        # main orchestrator
 │   ├── setup_db.py         # creates and seeds data/benchmark.db
-│   └── wrk_post.lua        # Lua script for wrk (POST /items)
+│   ├── wrk_*.lua           # endpoint-specific wrk scripts
+│   └── wrk_runner.py       # remote load-generator companion
+├── analysis/
+│   ├── analyze.py          # statistical analysis and plots
+│   └── Dockerfile          # reproducible analysis container
+├── scripts/
+│   ├── run_on_mac.sh       # Mac-side wrk runner
+│   └── run_on_pi.sh        # Pi-side collection protocol
 └── data/
-    └── .gitkeep            # directory tracked; CSV and DB files are gitignored
+  ├── benchmarks_*.csv    # collected benchmark outputs
+  └── benchmark.db        # generated SQLite database
 ```
 
 ---
 
 ## API Contract (executive summary)
 
-All 5 servers implement **exactly** the same 4 endpoints. Any behavioral divergence
+All 5 primary servers implement **exactly** the same 5 CRUD endpoints. Any behavioral divergence
 invalidates the comparison. The full contract is in
 [`docs/specs/0002-api-contract/spec.md`](specs/0002-api-contract/spec.md).
 
@@ -183,6 +203,9 @@ invalidates the comparison. The full contract is in
 | `GET` | `/items/:id` (not found) | 404 | `{"error": "not found"}` |
 | `POST` | `/items` | 201 | `{id, name, created_at}` |
 | `POST` | `/items` (missing `name`) | 400 | `{"error": "name is required"}` |
+| `PUT` | `/items/:id` | 200 | `{id, name, created_at}` |
+| `PUT` | `/items/:id` (missing `name`) | 400 | `{"error": "name is required"}` |
+| `PUT` | `/items/:id` (not found) | 404 | `{"error": "not found"}` |
 | `DELETE` | `/items/:id` | 204 | (no body) |
 | `DELETE` | `/items/:id` (not found) | 404 | `{"error": "not found"}` |
 
@@ -205,8 +228,10 @@ CREATE TABLE IF NOT EXISTS items (
 
 ### Important constraints
 
-- **Single-process**: no server may fork or use multiple workers.
-  Python uses `granian --workers 1`. Node.js does not use `cluster`.
+- **Primary comparison**: Go, Rust, Node.js, and .NET run as single server processes.
+  Python's main configuration uses granian workers for the full collection, with
+  `python-1w` retained as the single-worker appendix reference. Node.js does not use
+  `cluster`.
 - **No pre-loading**: no server loads all rows into memory at startup.
   Every request queries the database.
 - **No authentication or rate limiting**: the goal is to measure raw server
@@ -232,7 +257,7 @@ wrk -t4 -c30 -d30s -T30s -L --script benchmark/wrk_post.lua http://localhost:808
 
 ### Number of runs
 
-- **N = 30** measured runs per server (discarding 3 warmup runs)
+- **N = 50** measured runs per cell in the full collection script (discarding 3 warmup runs); configurable with `RUNS` or `--runs`
 - Server order **randomized** each repetition (avoids position bias)
 - Thermal cooldown between runs (idle until temp ≤ baseline + 5°C)
 
@@ -247,19 +272,24 @@ wrk -t4 -c30 -d30s -T30s -L --script benchmark/wrk_post.lua http://localhost:808
 | Startup time (s) | wall-clock: `subprocess.Popen` → first `GET /items` with 200 |
 | Binary size (bytes) | `os.path.getsize()` before the run |
 | `rps_per_mb` | derived: `rps / ram_peak_mb` |
+| Energy per request | derived from Pi 5 PMIC power samples and wrk request count |
+| Heap snapshot path | optional per-run RSS/Pss/VmData/CPU time series JSON |
 
 ### Output CSV
 
-The harness appends one row per run to `data/benchmarks.csv` with 20 columns:
+The harness writes one row per run to a timestamped `data/benchmarks_*.csv` file with 29 columns:
 
 ```
-run_id, language, run_number, is_warmup,
+run_id, language, endpoint, run_number, is_warmup,
 rps, p50_ms, p75_ms, p90_ms, p99_ms, errors,
-ram_peak_mb, cpu_avg_pct,
+ram_idle_mb, ram_peak_mb, cpu_avg_pct,
 startup_s, binary_size_bytes,
 rps_per_mb,
+avg_power_w, energy_per_req_mj,
 cpu_governor, swap_mb, pi_model, kernel_version,
-timestamp_utc
+timestamp_utc,
+connections, cold_cache, pss_peak_kb, vm_data_peak_kb,
+heap_snapshot_path
 ```
 
 ---
@@ -358,7 +388,7 @@ exercising serialization. It is small enough not to distort startup time or RAM 
 Raw throughput (RPS) favors languages with higher RAM usage (more cache, buffers,
 pre-allocation). Pure RAM footprint favors languages with lower throughput. `rps_per_mb`
 captures the trade-off in a single dimension and is directly relevant for deciding which
-language to use on a Pi with 8 GB shared across multiple services.
+language to use on a Pi with finite RAM shared across multiple services.
 
 ### Why wrk instead of k6 or ab?
 
@@ -370,10 +400,9 @@ resources, and Lua script support allows POST with JSON body without configurati
 
 ## What is NOT in this repository
 
-- Statistical analysis of the data (R/Python scripts in the research repository)
-- The LaTeX paper (in `woliveiras/research/papers/2026-lang-self-hosted-pi/`)
-- Measured data (`data/*.csv` and `data/*.db` are gitignored — collected on the Pi)
-- Pi OS provisioning scripts
+- Pi OS image provisioning automation
+- External network or power instrumentation beyond the Pi 5 PMIC readings
+- Raw temporary files from interrupted benchmark runs unless copied into `data/`
 
 ---
 
@@ -387,6 +416,6 @@ resources, and Lua script support allows POST with JSON body without configurati
 | [0004 — Server: Go](specs/0004-server-go/spec.md) | net/http + modernc.org/sqlite |
 | [0005 — Server: Rust](specs/0005-server-rust/spec.md) | Axum 0.8.9 + sqlx |
 | [0006 — Server: Python](specs/0006-server-python/spec.md) | FastAPI + granian single worker |
-| [0007 — Server: Node.js](specs/0007-server-nodejs/spec.md) | Fastify 5 + better-sqlite3 |
+| [0007 — Server: Node.js](specs/0007-server-nodejs/spec.md) | Fastify 5 + node:sqlite |
 | [0008 — Server: .NET](specs/0008-server-dotnet/spec.md) | ASP.NET Core 10 Minimal APIs + Kestrel |
 | [0009 — Benchmark Harness](specs/0009-benchmark-harness/spec.md) | benchmark.py, wrk, CSV schema |

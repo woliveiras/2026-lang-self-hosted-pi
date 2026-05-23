@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # run_on_mac.sh — Mac-side load generator companion.
 #
-# Architecture (two-machine setup, May 2026 paper revision):
+# Architecture (two-machine setup):
 #   - Mac (this machine): runs wrk against the Pi over the LAN. wrk_runner.py
 #     polls the Pi via SSH for /tmp/bench_wrk_request.json, runs wrk against
 #     http://PI_IP:PORT, and writes /tmp/bench_wrk_result.txt back via SSH.
@@ -15,24 +15,24 @@
 # Prerequisites on the Mac:
 #   - wrk installed:        brew install wrk
 #   - SSH key-based access to the Pi without a password prompt, e.g.:
-#       ssh-copy-id chinelo@192.168.68.171
-#       ssh chinelo@192.168.68.171 echo ok   # must print "ok" with no prompt
+#       ssh-copy-id pi-user@pi-hostname.local
+#       ssh pi-user@pi-hostname.local echo ok   # must print "ok" with no prompt
 #   - This repo checked out (the script uses ./benchmark/*.lua and
 #     ./benchmark/wrk_runner.py).
 #
 # Usage:
-#   bash scripts/run_on_mac.sh
+#   PI_HOST=pi-user@pi-hostname.local PI_IP=pi-hostname.local bash scripts/run_on_mac.sh
 #
 # Env toggles:
-#   PI_HOST=chinelo@192.168.68.171   SSH target (default below)
-#   PI_IP=192.168.68.171             IP the Mac uses to reach the Pi for wrk
+#   PI_HOST=pi-user@pi-hostname.local SSH target for the Pi
+#   PI_IP=pi-hostname.local           IP or hostname the load generator uses for wrk
 
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
-PI_HOST="${PI_HOST:-chinelo@192.168.68.171}"
-PI_IP="${PI_IP:-192.168.68.171}"
+: "${PI_HOST:?Set PI_HOST to the Pi SSH target, e.g. pi-user@pi-hostname.local}"
+: "${PI_IP:?Set PI_IP to the Pi address used by wrk, e.g. pi-hostname.local or 192.168.1.23}"
 
 LUA_DIR="$(pwd)/benchmark"
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full re-collection (May 2026 paper revision).
+# Full benchmark collection.
 #
 # Single self-contained dataset addressing reviewer-style concerns:
 #   - N=50 measured runs per cell (was 30)
@@ -9,7 +9,7 @@
 #   - Per-run memory time series (RSS/Pss/VmData) for offline heap analysis
 #   - Optional cold-cache mode (`COLD_CACHE=1`) for startup_s sensitivity
 #
-# Run on the Pi (chinelo@192.168.1.158):
+# Run on the Raspberry Pi host:
 #   bash scripts/run_full_benchmark.sh
 #
 # Optional env toggles:
